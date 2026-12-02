@@ -1,0 +1,25 @@
+# Reference only: the production pack must be signed with the configured
+# Ed25519 content-pack key and installed as linux-inventory-v3.yaml.
+version: 3
+kind: inventory
+collectors:
+  # Existing inventory collectors are tagged inventory. Empty purpose also
+  # defaults to inventory for compatibility with old signed packs.
+  - id: os-release
+    purpose: inventory
+    cmd: cat /etc/os-release
+
+  - id: pkgs-dpkg
+    purpose: inventory
+    when: os_family == "debian"
+    cmd: dpkg-query -W -f '${Package}\\t${Version}\\t${Architecture}\\t${db:Status-Status}\\t${source:Package}\\t${source:Version}\\n'
+
+  # This helper must be provisioned separately on the target VM. Forager
+  # remains connected over SSH as nudgebee-ro and may sudo only this path.
+  - id: runtime-snapshot
+    purpose: runtime
+    when: os_family == "debian"
+    cmd: sudo -n /usr/local/libexec/nudgebee-runtime-snapshot
+
+signature: ""
+
