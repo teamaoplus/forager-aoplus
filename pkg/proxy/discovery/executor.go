@@ -46,13 +46,14 @@ type TargetResult struct {
 
 // execConfig is the tunable part of an inventory run.
 type execConfig struct {
-	port            int
-	concurrency     int
-	hostTimeout     time.Duration
-	commandTimeout  time.Duration
-	maxOutputBytes  int
-	dialTimeout     time.Duration
-	sshClientConfig *ssh.ClientConfig
+	port             int
+	concurrency      int
+	hostTimeout      time.Duration
+	commandTimeout   time.Duration
+	maxOutputBytes   int
+	dialTimeout      time.Duration
+	sshClientConfig  *ssh.ClientConfig
+	collectorPurpose string
 
 	// hostKeyAlgos picks the host key algorithms to request per address from
 	// known_hosts; nil leaves x/crypto's defaults. See hostkeys.
@@ -112,7 +113,7 @@ func inventoryHost(ctx context.Context, host string, pack *Pack, cfg execConfig)
 	}
 	res.Facts = parseFacts(probeOut)
 
-	collectors, skipped := pack.Select(res.Facts)
+	collectors, skipped := pack.SelectPurpose(res.Facts, cfg.collectorPurpose)
 	res.Skipped = skipped
 	res.Collected = make(map[string]string, len(collectors))
 	res.CollectorExitCodes = make(map[string]int, len(collectors))

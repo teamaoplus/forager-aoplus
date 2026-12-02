@@ -562,6 +562,14 @@ func (p *Proxy) handleInventory(ctx context.Context, req *proxy.ActionRequest) (
 		return nil, fmt.Errorf("discovery_inventory: %d targets exceeds limit of %d", len(targets), maxTargetsPerRequest)
 	}
 
+	purpose, ok := stringParam(req.Params, "collector_purpose")
+	if !ok || purpose == "" {
+		purpose = PurposeInventory
+	}
+	if purpose != PurposeInventory && purpose != PurposeRuntime {
+		return nil, fmt.Errorf("discovery_inventory: unsupported collector_purpose %q", purpose)
+	}
+
 	pack, err := p.resolvePack(req.Params)
 	if err != nil {
 		return nil, fmt.Errorf("discovery_inventory: %w", err)
@@ -586,14 +594,15 @@ func (p *Proxy) handleInventory(ctx context.Context, req *proxy.ActionRequest) (
 	allowed, rejected := p.partitionTargetsByScope(ctx, targets, cfg.Concurrency)
 
 	execCfg := execConfig{
-		port:            cfg.Port,
-		concurrency:     cfg.Concurrency,
-		hostTimeout:     time.Duration(cfg.HostTimeoutS) * time.Second,
-		commandTimeout:  time.Duration(cfg.CommandTimeS) * time.Second,
-		maxOutputBytes:  cfg.MaxOutputBytes,
-		dialTimeout:     time.Duration(cfg.DialTimeoutS) * time.Second,
-		sshClientConfig: sshCfg,
-		hostKeyAlgos:    hostKeyAlgos,
+		port:             cfg.Port,
+		concurrency:      cfg.Concurrency,
+		hostTimeout:      time.Duration(cfg.HostTimeoutS) * time.Second,
+		commandTimeout:   time.Duration(cfg.CommandTimeS) * time.Second,
+		maxOutputBytes:   cfg.MaxOutputBytes,
+		dialTimeout:      time.Duration(cfg.DialTimeoutS) * time.Second,
+		sshClientConfig:  sshCfg,
+		hostKeyAlgos:     hostKeyAlgos,
+		collectorPurpose: purpose,
 	}
 	if v, ok := intParam(req.Params, "concurrency"); ok && v > 0 && v <= maxConcurrency {
 		execCfg.concurrency = v
@@ -603,15 +612,15 @@ func (p *Proxy) handleInventory(ctx context.Context, req *proxy.ActionRequest) (
 	results := runInventory(ctx, allowed, pack, execCfg)
 	results = append(results, rejected...)
 
-	var ok int
+	var successCount int
 	for _, r := range results {
 		if r.Status == StatusOK {
-			ok++
+			successCount++
 		}
 	}
 	p.logger.Info("discovery inventory complete",
 		"targets", len(results),
-		"ok", ok,
+		"ok", successCount,
 		"pack_version", pack.Version,
 		"duration", time.Since(start).Round(time.Millisecond),
 	)
@@ -866,6 +875,15 @@ func stringSliceParam(params map[string]any, key string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("%s must be a list of strings", key)
 	}
+}
+
+func stringParam(params map[string]any, key string) (string, bool) {
+	v, ok := params[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
 }
 
 func intParam(params map[string]any, key string) (int, bool) {

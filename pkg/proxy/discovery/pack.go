@@ -28,15 +28,21 @@ type Pack struct {
 
 // Collector is one command to run on a matching host.
 type Collector struct {
-	ID   string `yaml:"id"`
-	When string `yaml:"when,omitempty"` // empty = run on every host
-	Cmd  string `yaml:"cmd"`
+	ID      string `yaml:"id"`
+	Purpose string `yaml:"purpose,omitempty"` // inventory (default) or runtime
+	When    string `yaml:"when,omitempty"`    // empty = run on every host
+	Cmd     string `yaml:"cmd"`
 
 	expr *whenExpr // parsed once at pack validation time to avoid per-host re-parsing
 }
 
 // KindInventory is the only pack kind Phase 0 executes.
 const KindInventory = "inventory"
+
+const (
+	PurposeInventory = "inventory"
+	PurposeRuntime   = "runtime"
+)
 
 // maxPackBytes bounds a fetched pack before parsing.
 const maxPackBytes = 1 << 20 // 1MB
@@ -188,6 +194,13 @@ func (p *Pack) validate() error {
 		}
 		seen[c.ID] = true
 
+		if c.Purpose == "" {
+			c.Purpose = PurposeInventory
+		}
+		if c.Purpose != PurposeInventory && c.Purpose != PurposeRuntime {
+			return fmt.Errorf("collector %q has unsupported purpose %q", c.ID, c.Purpose)
+		}
+
 		if strings.TrimSpace(c.Cmd) == "" {
 			return fmt.Errorf("collector %q has no cmd", c.ID)
 		}
@@ -209,10 +222,26 @@ func (p *Pack) validate() error {
 // in pack order. A guard referencing an unknown fact does not match — see
 // evalWhen.
 func (p *Pack) Select(facts map[string]string) ([]Collector, []SkippedCollector) {
+	return p.SelectPurpose(facts, PurposeInventory)
+}
+
+// SelectPurpose returns matching collectors for one explicitly requested purpose.
+// Empty purpose defaults to inventory for backward compatibility.
+func (p *Pack) SelectPurpose(facts map[string]string, purpose string) ([]Collector, []SkippedCollector) {
+	if purpose == "" {
+		purpose = PurposeInventory
+	}
 	run := make([]Collector, 0, len(p.Collectors))
 	var skipped []SkippedCollector
 
 	for _, c := range p.Collectors {
+		collectorPurpose := c.Purpose
+		if collectorPurpose == "" {
+			collectorPurpose = PurposeInventory
+		}
+		if collectorPurpose != purpose {
+			continue
+		}
 		if c.When == "" {
 			run = append(run, c)
 			continue

@@ -179,6 +179,44 @@ func TestSelect_MissingFactSkipsWithReason(t *testing.T) {
 	}
 }
 
+func TestSelectPurpose_SeparatesInventoryAndRuntime(t *testing.T) {
+	pub, priv := testKeys(t)
+	body := `version: 3
+kind: inventory
+collectors:
+  - id: os-release
+    cmd: cat /etc/os-release
+  - id: runtime-snapshot
+    purpose: runtime
+    cmd: sudo -n /usr/local/libexec/nudgebee-runtime-snapshot`
+	pack, err := ParseAndVerify([]byte(signPack(t, body, priv)), pub)
+	if err != nil {
+		t.Fatalf("verifying pack: %v", err)
+	}
+
+	inventory, skipped := pack.SelectPurpose(map[string]string{}, PurposeInventory)
+	if len(skipped) != 0 || !equalStrings(collectorIDs(inventory), []string{"os-release"}) {
+		t.Fatalf("inventory selection = %v, skipped=%v", collectorIDs(inventory), skipped)
+	}
+	runtime, skipped := pack.SelectPurpose(map[string]string{}, PurposeRuntime)
+	if len(skipped) != 0 || !equalStrings(collectorIDs(runtime), []string{"runtime-snapshot"}) {
+		t.Fatalf("runtime selection = %v, skipped=%v", collectorIDs(runtime), skipped)
+	}
+}
+
+func TestParseAndVerify_RejectsUnknownCollectorPurpose(t *testing.T) {
+	pub, priv := testKeys(t)
+	body := `version: 3
+kind: inventory
+collectors:
+  - id: bad
+    purpose: remediation
+    cmd: true`
+	if _, err := ParseAndVerify([]byte(signPack(t, body, priv)), pub); err == nil {
+		t.Fatal("unknown collector purpose was accepted")
+	}
+}
+
 func TestWhenExpr(t *testing.T) {
 	cases := []struct {
 		expr  string
