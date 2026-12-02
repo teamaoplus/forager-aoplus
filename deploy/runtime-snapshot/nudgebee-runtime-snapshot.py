@@ -1,0 +1,860 @@
+	#!/usr/bin/python3
+"""Read-only Debian/Ubuntu process and package ownership snapshot for Nudgebee.
+
+Helper version 2 adds bounded, derived identity evidence for application
+mapping: process parent/user/working directory, an interpreter entrypoint
+(script, jar, module, main class), systemd unit descriptions and package
+section/priority. It never reports raw command lines, arguments or
+environment, and it never writes anything.
+"""
+import datetime
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+
+HELPER_VERSION = 2
+MAX_FIELD = 512                 # longest single string reported from the VM
+MAX_UNITS = 256                 # systemd units described per snapshot
+MAX_PAYLOAD_BYTES = 900000      # stay below Forager's default 1 MB output cap
+TIME_BUDGET_SECONDS = 150       # Nudgebee kills the helper at 180 s
+_DEADLINE = None
+
+
+# Linux PF_KTHREAD flag from include/linux/sched.h. Kernel threads do not
+# expose a normal /proc/<pid>/exe link and are intentionally excluded from
+# the user-space process inventory.
+PF_KTHREAD = 0x00200000
+
+
+def stat_is_kernel_thread(stat_text):
+    """Return whether a /proc/<pid>/stat record has PF_KTHREAD set.
+
+    The comm field is parenthesized and can contain spaces and parentheses.
+    Parse fields after its final closing parenthesis; flags is field 9 overall,
+    which is index 6 in this tail (field 3, state, is index 0).
+    """
+    try:
+        fields = stat_text[stat_text.rindex(")") + 2:].split()
+        return bool(int(fields[6]) & PF_KTHREAD)
+    except (ValueError, IndexError):
+        return False
+
+
+def is_kernel_thread(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return stat_is_kernel_thread(f.read())
+    except OSError:
+        # The process may have exited between the failed exe lookup and this
+        # check. In that case it remains a genuine vanished-during-scan event.
+        return False
+
+
+def clip(value, limit=MAX_FIELD):
+    return value if len(value) <= limit else value[:limit]
+
+
+def over_budget():
+    return _DEADLINE is not None and time.monotonic() > _DEADLINE
+
+
+def parse_stat(stat_text):
+    """Return (ppid, start_ticks) from a /proc/<pid>/stat record, else (None, None).
+
+    comm may contain spaces and parentheses, so fields are parsed after the
+    LAST ')'. In that tail, index 0 is field 3 (state): ppid is index 1 and
+    starttime (field 22) is index 19.
+    """
+    try:
+        fields = stat_text[stat_text.rindex(")") + 2:].split()
+        return int(fields[1]), int(fields[19])
+    except (ValueError, IndexError):
+        return None, None
+
+
+def parse_status_uid(status_text):
+    for line in status_text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            try:
+                return int(parts[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+_USER_CACHE = {}
+
+
+def user_name(uid):
+    if uid not in _USER_CACHE:
+        try:
+            _USER_CACHE[uid] = pwd.getpwuid(uid).pw_name
+        except (KeyError, OverflowError):
+            _USER_CACHE[uid] = ""
+    return _USER_CACHE[uid]
+
+
+def root_identity(pid):
+    """(device, inode) of the process's root directory.
+
+    A process in a container or chroot sees a different root filesystem, so
+    paths in its /proc/<pid>/maps are not host paths. Systemd-hardened services
+    often have a private mount namespace but share the host root, so comparing
+    mount namespaces would wrongly flag them; the root directory is the right test.
+    """
+    try:
+        st = os.stat(f"/proc/{pid}/root")
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def is_foreign_root(init_root, process_root):
+    return init_root is not None and process_root is not None and init_root != process_root
+
+
+_SCRIPT_EXT = (".py", ".js", ".mjs", ".cjs", ".sh", ".php", ".rb", ".pl", ".jar", ".dll")
+_PATHLIKE = re.compile(r"^[\w@%+=:,./~-]+$")
+_CLASSLIKE = re.compile(r"^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)*$")
+_MODULELIKE = re.compile(r"^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)*(/[A-Za-z_][\w$.]*)?$")
+
+
+def _valid_entry(kind, value):
+    if not value or len(value) > MAX_FIELD:
+        return False
+    if kind in ("script", "jar", "assembly"):
+        return bool(_PATHLIKE.match(value)) and ("/" in value or value.endswith(_SCRIPT_EXT))
+    if kind == "main_class":
+        return bool(_CLASSLIKE.match(value))
+    if kind == "module":
+        return bool(_MODULELIKE.match(value))
+    return False
+
+
+
+def _entry_python(args):
+    value_options = {"-W", "-X", "-Q"}
+    flags = {"-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-u", "-v",
+             "-q", "-x", "-P"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-m" and i + 1 < len(args):
+            return ("module", args[i + 1])
+        if arg.startswith("-m") and len(arg) > 2 and not arg.startswith("--"):
+            return ("module", arg[2:])
+        if arg == "-c" or (arg.startswith("-c") and len(arg) > 2 and not arg.startswith("--")):
+            return None
+        if arg == "--":
+            return ("script", args[i + 1]) if i + 1 < len(args) else None
+        if arg in value_options:
+            i += 2
+            continue
+        if arg.startswith(("-W", "-X", "-Q")) and len(arg) > 2:
+            i += 1
+            continue
+        if arg in flags:
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return ("script", arg)
+    return None
+
+
+_JAVA_VALUE_OPTS = {"-cp", "-classpath", "--class-path", "-p", "--module-path",
+                    "--add-modules", "--add-opens", "--add-exports", "--add-reads",
+                    "--upgrade-module-path", "--limit-modules", "--patch-module"}
+
+
+
+def _entry_java(args):
+    value_options = _JAVA_VALUE_OPTS
+    no_value = {"-ea", "-enableassertions", "-da", "-disableassertions",
+                "-esa", "-enablesystemassertions", "-dsa",
+                "-disablesystemassertions", "-server", "-client",
+                "-showversion", "-version", "-X"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-jar" and i + 1 < len(args):
+            return ("jar", args[i + 1])
+        if arg in ("-m", "--module") and i + 1 < len(args):
+            return ("module", args[i + 1])
+        if arg.startswith("--module="):
+            return ("module", arg.split("=", 1)[1])
+        if arg in value_options:
+            i += 2
+            continue
+        if arg in no_value or arg.startswith(("-D", "-X", "-verbose:")):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return ("main_class", arg)
+    return None
+
+
+
+def _entry_node(args):
+    value_options = {"-r", "--require", "--import", "--loader",
+                     "--experimental-loader", "--conditions", "--inspect-port",
+                     "--title", "--input-type", "--env-file",
+                     "--env-file-if-exists", "--watch-path"}
+    flags = {"--watch", "--test", "--check", "--eval", "--print",
+             "--no-warnings", "--trace-warnings", "--enable-source-maps",
+             "--experimental-strip-types", "--inspect", "--inspect-brk"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-e", "--eval", "-p", "--print"):
+            return None
+        if arg == "--":
+            return ("script", args[i + 1]) if i + 1 < len(args) else None
+        if arg in value_options:
+            i += 2
+            continue
+        if any(arg.startswith(option + "=") for option in value_options):
+            i += 1
+            continue
+        if arg in flags or arg.startswith("--inspect="):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return ("script", arg)
+    return None
+
+
+
+def _entry_shell(args):
+    flags = {"-s", "-i", "-l", "-e", "-u", "-v", "-x"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-c", "--command"):
+            return None
+        if arg in ("-o", "+o"):
+            i += 2
+            continue
+        if arg in flags:
+            i += 1
+            continue
+        if arg.startswith("-") or arg.startswith("+"):
+            return None
+        return ("script", arg)
+    return None
+
+
+
+def _entry_first_script(value_opts, inline_opts, flags=()):
+    def derive(args):
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in inline_opts:
+                return None
+            if arg in value_opts:
+                i += 2
+                continue
+            if arg in flags:
+                i += 1
+                continue
+            if arg.startswith("-"):
+                return None
+            return ("script", arg)
+        return None
+    return derive
+
+
+def _entry_dotnet(args):
+    value_options = {
+        "--additional-deps", "--depsfile", "--runtimeconfig", "--fx-version",
+        "--roll-forward", "--roll-forward-on-no-candidate-fx",
+        "--additionalprobingpath", "--configfile", "--diagnostics-output",
+        "--startup-hook", "--hostfxr-path",
+    }
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return ("assembly", args[i + 1]) if i + 1 < len(args) else None
+        if arg == "exec":
+            i += 1
+            continue
+        if arg in value_options:
+            i += 2
+            continue
+        if any(arg.startswith(option + "=") for option in value_options):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        if arg.endswith(".dll"):
+            return ("assembly", arg)
+        return None
+    return None
+
+
+def _entry_php(args):
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-r", "-R", "-B", "-E"):
+            return None
+        if arg == "-f" and i + 1 < len(args):
+            return ("script", args[i + 1])
+        if arg in ("-d", "-c"):
+            i += 2
+            continue
+        if arg == "-n":
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return ("script", arg)
+    return None
+
+
+_INTERPRETERS = (
+    (re.compile(r"^python[0-9.]*$"), _entry_python),
+    (re.compile(r"^java$"), _entry_java),
+    (re.compile(r"^(node|nodejs)$"), _entry_node),
+    (re.compile(r"^(bash|sh|dash|zsh|ksh)$"), _entry_shell),
+    (re.compile(r"^php[0-9.]*$"), _entry_php),
+    (re.compile(r"^ruby[0-9.]*$"), _entry_first_script({"-r", "-I", "-C"}, {"-e"}, {"-w", "-W", "-v", "-E", "-U", "-S", "-s", "-x"})),
+    (re.compile(r"^perl[0-9.]*$"), _entry_first_script({"-I", "-M", "-m"}, {"-e", "-E"}, {"-T", "-t", "-w", "-W", "-X", "-n", "-p", "-a", "-F", "-l", "-0", "-s"})),
+    (re.compile(r"^dotnet$"), _entry_dotnet),
+)
+
+
+def derive_entrypoint(exe_path, argv, cwd):
+    """Derive a bounded entrypoint identity from an interpreter command line.
+
+    Only the program NAMED on the command line is returned (script, jar,
+    module, main class). Options, arguments and anything that is not shaped
+    like a path or identifier are discarded, so secrets passed as arguments
+    cannot leak. Returns None when nothing reliable can be derived.
+    """
+    base = os.path.basename(exe_path.replace(" (deleted)", ""))
+    derive = None
+    for pattern, fn in _INTERPRETERS:
+        if pattern.match(base):
+            derive = fn
+            break
+    if derive is None or not argv:
+        return None
+    # Processes may rewrite argv[0] (setproctitle); then argv[1:] is not an
+    # argument vector and nothing can be derived reliably.
+    first = os.path.basename(argv[0].split(" ", 1)[0])
+    if not pattern.match(first):
+        return None
+    found = derive(argv[1:])
+    if not found:
+        return None
+    kind, value = found
+    if not _valid_entry(kind, value):
+        return None
+    path = ""
+    if kind in ("script", "jar", "assembly"):
+        if value.startswith("/"):
+            path = os.path.normpath(value)
+        elif cwd and cwd.startswith("/"):
+            path = os.path.normpath(os.path.join(cwd, value))
+    entry = {"kind": kind, "value": clip(value)}
+    if path:
+        entry["path"] = clip(path)
+    return entry
+
+
+def read_cmdline(pid):
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        raw = f.read(8192)
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part][:64]
+
+
+def process_evidence(pid, exe):
+    """Additive per-process identity evidence. Never raises: a field that cannot
+    be read is simply absent, and the caller's coverage counters are untouched."""
+    base = f"/proc/{pid}"
+    out = {}
+    try:
+        with open(base + "/stat", encoding="ascii", errors="replace") as f:
+            ppid, start_ticks = parse_stat(f.read())
+        if ppid is not None:
+            out["ppid"] = ppid
+            out["start_ticks"] = start_ticks
+    except OSError:
+        pass
+    try:
+        with open(base + "/status", encoding="utf-8", errors="replace") as f:
+            uid = parse_status_uid(f.read())
+        if uid is not None:
+            out["uid"] = uid
+            name = user_name(uid)
+            if name:
+                out["user"] = clip(name)
+    except OSError:
+        pass
+    cwd = ""
+    try:
+        cwd = os.readlink(base + "/cwd")
+        out["cwd"] = clip(cwd)
+    except OSError:
+        pass
+    try:
+        entry = derive_entrypoint(exe, read_cmdline(pid), cwd)
+        if entry:
+            out["entrypoint"] = entry
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def run(args):
+    try:
+        p = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=8, check=False)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+
+def systemd_unit(cgroups):
+    for path in cgroups:
+        m = re.search(r"(?:^|/)([^/]+\.service)(?:$|/)", path)
+        if m:
+            return m.group(1)
+    return None
+
+
+_UNIT_PROPS = ("LoadState", "FragmentPath", "DropInPaths", "ExecStart",
+               "WorkingDirectory", "User", "Type", "Description")
+
+
+def parse_systemctl_show(text):
+    props = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            props[key] = value
+    return props
+
+
+def describe_unit(unit):
+    """Facts about one systemd unit from `systemctl show`, or None.
+
+    ExecStart is reported as the executable PATH only; its argument vector is
+    never kept. Ownership describes the unit file itself, resolved through
+    realpath so merged-/usr aliases (/lib vs /usr/lib) match dpkg's records.
+    """
+    args = ["systemctl", "show", "--no-pager"]
+    for prop in _UNIT_PROPS:
+        args += ["-p", prop]
+    rc, out = run(args + [unit])
+    if rc != 0:
+        return None
+    props = parse_systemctl_show(out)
+    if props.get("LoadState") not in (None, "loaded"):
+        return None
+    info = {}
+    fragment = props.get("FragmentPath", "")
+    if fragment:
+        info["fragment_path"] = clip(fragment)
+        real = os.path.realpath(fragment)
+        if real != fragment:
+            info["fragment_real_path"] = clip(real)
+        row = owner_for(real)
+        info["fragment_ownership_status"] = row["ownership_status"]
+        if row["owners"]:
+            info["fragment_owners"] = row["owners"]
+    drop_ins = [clip(p) for p in props.get("DropInPaths", "").split() if p][:16]
+    if drop_ins:
+        info["drop_in_paths"] = drop_ins
+    match = re.search(r"\bpath=([^ ;]+)", props.get("ExecStart", ""))
+    if match:
+        info["exec_path"] = clip(match.group(1))
+    for key, field in (("WorkingDirectory", "working_directory"), ("User", "user"),
+                       ("Type", "type"), ("Description", "description")):
+        if props.get(key):
+            info[field] = clip(props[key])
+    return info
+
+
+_DPKG_READY = None
+
+
+def dpkg_database_ready():
+    """Whether dpkg-query can answer a lookup it must know the answer to.
+
+    `dpkg-query -S` exits 1 with "no path found" both for a path no package
+    owns and when the dpkg database is missing or unreadable (verified on
+    dpkg 1.22.6). Exit status alone therefore cannot prove a path is unowned,
+    so before reporting that, confirm the database resolves dpkg-query itself.
+    Checked once per run.
+    """
+    global _DPKG_READY
+    if _DPKG_READY is None:
+        rc, out = run(["dpkg-query", "-S", "--", "/usr/bin/dpkg-query"])
+        _DPKG_READY = rc == 0 and out.startswith("dpkg: ")
+    return _DPKG_READY
+
+
+_PKG_DETAIL_CACHE = {}
+_DPKG_DETAIL_FORMAT = ("-f=${binary:Package}\t${Version}\t${Architecture}\t${source:Package}"
+                       "\t${source:Version}\t${Section}\t${Priority}\t${Essential}\n")
+
+
+def package_owner(package):
+    """Owner record for one package, from dpkg-query -W. Returns (status, owner)
+    where status is "ok", "unavailable" or "error". Successful lookups are cached
+    because the same package owns many files; failures are never cached."""
+    cached = _PKG_DETAIL_CACHE.get(package)
+    if cached is not None:
+        return "ok", dict(cached)
+    rc, detail = run(["dpkg-query", "-W", _DPKG_DETAIL_FORMAT, package])
+    if rc == 127:
+        return "unavailable", None
+    if rc != 0:
+        return "error", None
+    fields = detail.rstrip("\n").split("\t")
+    if len(fields) != 8:
+        return "error", None
+    name, version, arch, source_name, source_version, section, priority, essential = fields
+    # Nudgebee's existing DEB inventory parser keeps the epoch inline in
+    # Version and leaves the separate vm_package epoch column NULL. Mirror
+    # that exact identity convention for runtime ownership.
+    owner = {"pkg_type": "DEB", "name": name, "version": version, "arch": arch,
+             "epoch": None, "source_name": source_name or name,
+             "source_version": source_version or version}
+    if section:
+        owner["section"] = section
+    if priority:
+        owner["priority"] = priority
+    if essential.strip().lower() == "yes":
+        owner["essential"] = True
+    _PKG_DETAIL_CACHE[package] = owner
+    return "ok", dict(owner)
+
+
+def owner_for(path):
+    # Deleted mappings are intentionally unresolved: dpkg owns the current
+    # pathname, which may not be the inode still mapped by the process.
+    if path.endswith(" (deleted)"):
+        return {"path": path, "roles": [], "deleted": True,
+                "ownership_status": "unavailable", "owners": []}
+    rc, out = run(["dpkg-query", "-S", "--", path])
+    if rc == 127:
+        return {"path": path, "roles": [], "deleted": False,
+                "ownership_status": "unavailable", "owners": []}
+    if rc == 1:
+        # dpkg-query documents exit status 1 for a query that found nothing. For
+        # this single exact-path lookup that is a positive observation (the path
+        # is not owned by a package) -- but only if the database is readable.
+        if not dpkg_database_ready():
+            return {"path": path, "roles": [], "deleted": False,
+                    "ownership_status": "unavailable", "owners": []}
+        return {"path": path, "roles": [], "deleted": False,
+                "ownership_status": "unowned", "owners": []}
+    if rc != 0:
+        # Exit status 2 is fatal/unrecoverable (for example, a dpkg database
+        # error); never turn it into a known-unowned result.
+        return {"path": path, "roles": [], "deleted": False,
+                "ownership_status": "error", "owners": []}
+    owners = []
+    detail_error = False
+    detail_unavailable = False
+    for line in out.splitlines():
+        if ": " not in line:
+            continue
+        package_field = line.split(": ", 1)[0]
+        for package in package_field.split(", "):
+            state, owner = package_owner(package)
+            if state == "unavailable":
+                detail_unavailable = True
+            elif state == "error":
+                detail_error = True
+            else:
+                owners.append(owner)
+    if detail_unavailable:
+        status = "unavailable"
+    elif detail_error or not owners:
+        # A partially failed detail lookup cannot safely be called resolved,
+        # even when another package owner was returned successfully.
+        status = "error"
+    else:
+        status = "resolved"
+    return {"path": path, "roles": [], "deleted": False,
+            "ownership_status": status, "owners": owners}
+
+
+def add_limitation(limitations, name):
+    if name not in limitations:
+        limitations.append(name)
+
+
+def calculate_coverage(summary, limitations):
+    # Keep the pre-v2 rule exactly: optional evidence counters do not enter it.
+    return "complete" if not any(summary[k] for k in (
+        "processes_denied", "processes_vanished_during_scan", "maps_read_failures",
+        "ownership_unresolved")) and not limitations else "partial"
+
+
+def unavailable_file_row(path, roles):
+    return {"path": path, "roles": sorted(roles), "deleted": path.endswith(" (deleted)"),
+            "ownership_status": "unavailable", "owners": []}
+
+
+def collect_file_ownership(files, summary, limitations):
+    """Resolve file ownership until the deadline; mark the unprocessed tail unavailable."""
+    file_rows = []
+    paths = sorted(files)
+    for index, path in enumerate(paths):
+        if over_budget():
+            add_limitation(limitations, "time_budget_exceeded")
+            remaining = paths[index:]
+            for pending_path in remaining:
+                file_rows.append(unavailable_file_row(pending_path, files[pending_path]))
+                summary["ownership_unresolved"] += 1
+            break
+
+        row = owner_for(path)
+        row["roles"] = sorted(files[path])
+        file_rows.append(row)
+        status = row["ownership_status"]
+        if status == "resolved":
+            summary["ownership_resolved"] += 1
+        elif status == "unowned":
+            # A known-unowned path is a positive observation, not an uncertainty.
+            summary["ownership_unowned"] += 1
+        else:
+            summary["ownership_unresolved"] += 1
+
+    summary["unique_files_seen"] = len(file_rows)
+    return file_rows
+
+
+def collect_unit_descriptions(processes, summary, limitations):
+    """Describe distinct observed systemd units, respecting both unit and time caps."""
+    units = {}
+    unit_names = sorted({p.get("systemd_unit") for p in processes if p.get("systemd_unit")})
+    for index, unit_name in enumerate(unit_names):
+        if index >= MAX_UNITS:
+            summary["units_unavailable"] += len(unit_names) - index
+            break
+        if over_budget():
+            add_limitation(limitations, "time_budget_exceeded")
+            summary["units_unavailable"] += len(unit_names) - index
+            break
+        description = describe_unit(unit_name)
+        if description is None:
+            summary["units_unavailable"] += 1
+        else:
+            units[unit_name] = description
+            summary["units_described"] += 1
+    return units
+
+
+class PayloadTooLargeError(RuntimeError):
+    pass
+
+
+def serialize_snapshot(payload, summary, limitations):
+    """Serialize under the output cap, dropping only optional v2 evidence once."""
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_PAYLOAD_BYTES:
+        payload.pop("units", None)
+        for process in payload.get("processes", []):
+            process.pop("cwd", None)
+            process.pop("entrypoint", None)
+        add_limitation(limitations, "optional_evidence_dropped_for_size")
+        payload["limitations"] = list(limitations)
+        payload["coverage"] = calculate_coverage(summary, limitations)
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_PAYLOAD_BYTES:
+        raise PayloadTooLargeError(
+            f"runtime snapshot core payload is {len(encoded)} bytes; "
+            f"maximum is {MAX_PAYLOAD_BYTES}"
+        )
+    return encoded.decode("utf-8")
+
+
+def main():
+    global _DEADLINE
+    _DEADLINE = time.monotonic() + TIME_BUDGET_SECONDS
+
+    if len(sys.argv) != 1:
+        print("this helper accepts no arguments", file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print("runtime snapshot helper must be run as root", file=sys.stderr)
+        return 1
+
+    processes, files = [], {}
+    summary = {
+        "processes_seen": 0,
+        "processes_collected": 0,
+        "processes_denied": 0,
+        "processes_vanished_during_scan": 0,
+        "kernel_threads_skipped": 0,
+        "foreign_root_processes": 0,
+        "entrypoints_derived": 0,
+        "units_described": 0,
+        "units_unavailable": 0,
+        "maps_read_failures": 0,
+        "unique_files_seen": 0,
+        "ownership_resolved": 0,
+        "ownership_unowned": 0,
+        "ownership_unresolved": 0,
+    }
+    limitations = []
+
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        boot_id = None
+        add_limitation(limitations, "boot_id_unavailable")
+
+    # Capture PID 1's root exactly once; compare root identity, not mount namespace,
+    # because systemd services may have private mount namespaces but share host root.
+    # Capture PID 1's root exactly once; compare root identity, not mount namespace,
+    # because systemd services may have private mount namespaces but share host root.
+    init_root = root_identity(1)
+
+    # If PID 1's root cannot be read, fall back to the helper's own host root.
+    # The helper runs on the host, so "/" provides a valid host-root baseline.
+    if init_root is None:
+        try:
+            st = os.stat("/")
+            init_root = (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+
+    # If both checks fail, retain the limitation and avoid unsafe attribution.
+    if init_root is None:
+        add_limitation(limitations, "pid1_root_identity_unavailable")
+    try:
+        proc_entries = os.scandir("/proc")
+        with proc_entries:
+            for entry in proc_entries:
+                if not entry.name.isdigit():
+                    continue
+                if over_budget():
+                    add_limitation(limitations, "time_budget_exceeded")
+                    break
+
+                summary["processes_seen"] += 1
+                pid = int(entry.name)
+                base = f"/proc/{pid}"
+                try:
+                    with open(base + "/comm", encoding="utf-8", errors="replace") as f:
+                        name = f.read().strip()
+                    exe = os.readlink(base + "/exe")
+                    with open(base + "/cgroup", encoding="utf-8", errors="replace") as f:
+                        cgroups = [line.rstrip("\n").split(":", 2)[-1] for line in f]
+
+                    process = {
+                        "pid": pid,
+                        "name": clip(name),
+                        "executable_path": clip(exe),
+                        "cgroup_paths": [clip(p) for p in cgroups[:64]],
+                        "systemd_unit": systemd_unit(cgroups),
+                        "mapped_library_paths": [],
+                    }
+
+                    process_root = init_root if pid == 1 else root_identity(pid)
+                    foreign = is_foreign_root(init_root, process_root)
+                    if foreign:
+                        process["foreign_root"] = True
+                        summary["foreign_root_processes"] += 1
+                        # Never query maps or add executable/library paths from
+                        # another root filesystem to the host package inventory.
+                        processes.append(process)
+                        summary["processes_collected"] += 1
+                        continue
+
+                    if init_root is None or process_root is None:
+                        # Without both sides of the comparison, a process cannot
+                        # safely be attributed to the host root. Keep the process
+                        # record, but omit its executable and mapped-library paths.
+                        add_limitation(limitations, "process_root_identity_unavailable")
+                        processes.append(process)
+                        summary["processes_collected"] += 1
+                        continue
+
+                    evidence = process_evidence(pid, exe)
+                    process.update(evidence)
+                    if "entrypoint" in evidence:
+                        summary["entrypoints_derived"] += 1
+
+                    if over_budget():
+                        # Preserve the process and its optional identity evidence,
+                        # but do not begin another potentially large maps read.
+                        add_limitation(limitations, "time_budget_exceeded")
+                        processes.append(process)
+                        summary["processes_collected"] += 1
+                        continue
+
+                    libs = set()
+                    with open(base + "/maps", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            parts = line.rstrip("\n").split(None, 5)
+                            if len(parts) < 6 or not parts[5].startswith("/"):
+                                continue
+                            path = parts[5]
+                            if ".so" in path:
+                                libs.add(path)
+
+                    process["mapped_library_paths"] = [clip(path) for path in sorted(libs)]
+                    processes.append(process)
+                    files.setdefault(exe, set()).add("executable")
+                    for library in libs:
+                        files.setdefault(library, set()).add("shared_library")
+                    summary["processes_collected"] += 1
+
+                except FileNotFoundError:
+                    # Kernel threads have no /proc/<pid>/exe; they are not
+                    # userland evidence and are intentionally not a coverage gap.
+                    if is_kernel_thread(pid):
+                        summary["kernel_threads_skipped"] += 1
+                    else:
+                        summary["processes_vanished_during_scan"] += 1
+                except PermissionError:
+                    summary["processes_denied"] += 1
+                except OSError:
+                    summary["maps_read_failures"] += 1
+    except OSError:
+        add_limitation(limitations, "proc_scan_unavailable")
+
+    file_rows = collect_file_ownership(files, summary, limitations)
+    units = collect_unit_descriptions(processes, summary, limitations)
+
+    payload = {
+        "schema_version": 1,
+        "helper_version": HELPER_VERSION,
+        "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "boot_id": boot_id,
+        "coverage": calculate_coverage(summary, limitations),
+        "processes": processes,
+        "files": file_rows,
+        "units": units,
+        "summary": summary,
+        "limitations": limitations,
+    }
+    try:
+        output = serialize_snapshot(payload, summary, limitations)
+    except PayloadTooLargeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(output)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+

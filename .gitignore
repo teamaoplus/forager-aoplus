@@ -37,3 +37,7 @@ proxy-agent.yaml
 
 # Docker
 docker-compose.override.yaml
+
+# Python bytecode (runtime-snapshot helper tests)
+__pycache__/
+*.pyc
