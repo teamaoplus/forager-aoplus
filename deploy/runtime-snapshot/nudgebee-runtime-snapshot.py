@@ -4,10 +4,14 @@
 Helper version 2 adds bounded, derived identity evidence for application
 mapping: process parent/user/working directory, an interpreter entrypoint
 (script, jar, module, main class), systemd unit descriptions and package
-section/priority. It never reports raw command lines, arguments or
+section/priority. Helper version 3 adds the optional top-level "listeners"
+object: listening TCP and unconnected UDP sockets of the helper's network
+namespace, read from /proc/net and attributed to holder PIDs through
+/proc/<pid>/fd. It never reports raw command lines, arguments or
 environment, and it never writes anything.
 """
 import datetime
+import ipaddress
 import json
 import os
 import pwd
@@ -16,7 +20,7 @@ import subprocess
 import sys
 import time
 
-HELPER_VERSION = 2
+HELPER_VERSION = 3
 MAX_FIELD = 512                 # longest single string reported from the VM
 MAX_UNITS = 256                 # systemd units described per snapshot
 MAX_PAYLOAD_BYTES = 900000      # stay below Forager's default 1 MB output cap
@@ -31,6 +35,13 @@ UNIT_DESCRIPTION_RESERVE_SECONDS = 30
 SUBPROCESS_TIMEOUT_SECONDS = 20     # per call, never beyond the current phase deadline
 DPKG_BATCH_MAX_PATHS = 256          # paths per dpkg-query -S call
 DPKG_BATCH_MAX_ARG_BYTES = 64 * 1024
+# Listener collection runs between the process scan and package ownership,
+# with its own budget capped at the ownership deadline, so it can never use
+# the unit-description reserve.
+LISTENER_BUDGET_SECONDS = 15
+MAX_LISTENERS = 1024                # listener records per snapshot
+MAX_HOLDERS_PER_LISTENER = 32       # holder PIDs reported per socket
+MAX_FDS_PER_PROCESS = 65536         # /proc/<pid>/fd entries inspected per process
 _DEADLINE = None                    # deadline of the phase currently running
 
 
@@ -891,12 +902,250 @@ def collect_unit_descriptions(processes, summary, limitations):
     return units
 
 
+# --- Listening sockets (helper version 3) --------------------------------
+
+# (file under /proc/net, protocol, family)
+_PROC_NET_TABLES = (("tcp", "tcp", "ipv4"), ("tcp6", "tcp", "ipv6"),
+                    ("udp", "udp", "ipv4"), ("udp6", "udp", "ipv6"))
+_TCP_LISTEN = "0A"          # TCP_LISTEN in include/net/tcp_states.h
+_UDP_UNCONNECTED = "07"     # TCP_CLOSE: a UDP socket with no connected peer
+
+
+def decode_proc_net_address(text, family):
+    """(address, port) from a /proc/net/{tcp,udp}[6] "ADDR:PORT" field.
+
+    The kernel prints the address as 32-bit words in host byte order (%08X of
+    a network-order value) and the port already in host order. IPv4-mapped
+    IPv6 addresses are written ::ffff:a.b.c.d explicitly, because str() of
+    them differs between Python versions.
+    """
+    hex_address, hex_port = text.split(":")
+    width = 8 if family == "ipv4" else 32
+    if len(hex_address) != width or len(hex_port) != 4:
+        raise ValueError("unexpected address width")
+    raw = b"".join(int(hex_address[i:i + 8], 16).to_bytes(4, sys.byteorder)
+                   for i in range(0, width, 8))
+    port = int(hex_port, 16)
+    if family == "ipv4":
+        return str(ipaddress.IPv4Address(raw)), port
+    address = ipaddress.IPv6Address(raw)
+    if address.ipv4_mapped is not None:
+        return "::ffff:" + str(address.ipv4_mapped), port
+    return address.compressed, port
+
+
+def parse_proc_net_table(text, protocol, family):
+    """(items, rejected_line_count) for the sockets of one /proc/net table that
+    are TCP LISTEN or UDP unconnected (unspecified remote address and port)."""
+    items, rejected = [], 0
+    for line in text.splitlines()[1:]:
+        fields = line.split()
+        if not fields:
+            continue
+        try:
+            if len(fields) < 10:
+                raise ValueError("short line")
+            state = fields[3].upper()
+            if protocol == "tcp":
+                if state != _TCP_LISTEN:
+                    continue
+                label = "listen"
+            else:
+                if state != _UDP_UNCONNECTED:
+                    continue
+                remote_address, remote_port = decode_proc_net_address(fields[2], family)
+                if remote_port != 0 or not ipaddress.ip_address(remote_address).is_unspecified:
+                    continue
+                label = "unconnected"
+            address, port = decode_proc_net_address(fields[1], family)
+            inode = int(fields[9])
+        except (ValueError, IndexError):
+            rejected += 1
+            continue
+        items.append({"protocol": protocol, "family": family, "local_address": address,
+                      "local_port": port, "state": label, "socket_inode": inode})
+    return items, rejected
+
+
+def read_listening_sockets(proc_root, summary, limitations):
+    """(items, tables_read) from /proc/net, sorted and capped at MAX_LISTENERS.
+    TCP sorts before UDP, so the cap drops UDP records first."""
+    items, tables_read = [], 0
+    for name, protocol, family in _PROC_NET_TABLES:
+        try:
+            with open(os.path.join(proc_root, "net", name), encoding="ascii", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            # Missing (for example IPv6 disabled) or unreadable: either way the
+            # sockets of this table were not observed.
+            add_limitation(limitations, "proc_net_unavailable:" + name)
+            continue
+        tables_read += 1
+        found, rejected = parse_proc_net_table(text, protocol, family)
+        items.extend(found)
+        summary["lines_rejected"] += rejected
+    if summary["lines_rejected"]:
+        add_limitation(limitations, "proc_net_lines_rejected")
+    items.sort(key=lambda i: (i["protocol"], i["family"], i["local_port"],
+                              i["local_address"], i["socket_inode"]))
+    summary["sockets_seen"] = len(items)
+    if len(items) > MAX_LISTENERS:
+        summary["listeners_dropped_cap"] = len(items) - MAX_LISTENERS
+        add_limitation(limitations, "listener_cap_reached")
+        items = items[:MAX_LISTENERS]
+    return items, tables_read
+
+
+def _read_start_ticks(proc_root, pid):
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), encoding="ascii", errors="replace") as f:
+            return parse_stat(f.read())[1]
+    except OSError:
+        return None
+
+
+def find_socket_holders(inodes, proc_root, foreign_of, summary, limitations):
+    """{inode: [holder, ...]} for the wanted socket inodes, from /proc/<pid>/fd.
+
+    start_ticks is read before and after a process's descriptors; a process
+    that vanished or whose PID was reused in between contributes no holder.
+    foreign_of(pid) returns True/False when the root comparison is possible,
+    else None (the holder then carries no foreign_root field).
+    """
+    holders = {}
+    if not inodes:
+        return holders
+    try:
+        with os.scandir(proc_root) as entries:
+            pids = sorted(int(e.name) for e in entries if e.name.isdigit())
+    except OSError:
+        add_limitation(limitations, "proc_scan_unavailable")
+        return holders
+    for pid in pids:
+        if over_budget():
+            add_limitation(limitations, "time_budget_exceeded")
+            break
+        start_ticks = _read_start_ticks(proc_root, pid)
+        if start_ticks is None:
+            summary["processes_fd_vanished"] += 1
+            continue
+        found, inspected, denied, truncated = set(), 0, False, False
+        fd_dir = os.path.join(proc_root, str(pid), "fd")
+        try:
+            with os.scandir(fd_dir) as fds:
+                for fd in fds:
+                    inspected += 1
+                    if inspected > MAX_FDS_PER_PROCESS:
+                        truncated = True
+                        break
+                    if inspected % 1024 == 0 and over_budget():
+                        truncated = True
+                        add_limitation(limitations, "time_budget_exceeded")
+                        break
+                    try:
+                        target = os.readlink(os.path.join(fd_dir, fd.name))
+                    except FileNotFoundError:
+                        continue            # descriptor closed while reading
+                    except PermissionError:
+                        denied = True
+                        continue
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        try:
+                            inode = int(target[8:-1])
+                        except ValueError:
+                            continue
+                        if inode in inodes:
+                            found.add(inode)
+        except FileNotFoundError:
+            summary["processes_fd_vanished"] += 1
+            continue
+        except PermissionError:
+            summary["processes_fd_denied"] += 1
+            add_limitation(limitations, "process_fd_denied")
+            continue
+        except OSError:
+            summary["processes_fd_denied"] += 1
+            add_limitation(limitations, "process_fd_denied")
+            continue
+        summary["processes_fd_scanned"] += 1
+        if denied:
+            summary["processes_fd_denied"] += 1
+            add_limitation(limitations, "process_fd_denied")
+        if inspected > MAX_FDS_PER_PROCESS:
+            summary["processes_fd_cap_reached"] += 1
+            add_limitation(limitations, "process_fd_cap_reached")
+        if not found:
+            continue
+        if _read_start_ticks(proc_root, pid) != start_ticks:
+            summary["processes_fd_vanished"] += 1   # exited or PID reused mid-read
+            continue
+        holder = {"pid": pid, "start_ticks": start_ticks}
+        foreign = foreign_of(pid)
+        if foreign is not None:
+            holder["foreign_root"] = bool(foreign)
+        for inode in found:
+            holders.setdefault(inode, []).append(holder)
+        if truncated and over_budget():
+            break
+    return holders
+
+
+def _listener_summary():
+    return {"sockets_seen": 0, "sockets_reported": 0, "sockets_attributed": 0,
+            "sockets_unattributed": 0, "listeners_dropped_cap": 0,
+            "holders_dropped_cap": 0, "lines_rejected": 0, "processes_fd_scanned": 0,
+            "processes_fd_denied": 0, "processes_fd_vanished": 0,
+            "processes_fd_cap_reached": 0}
+
+
+def collect_listeners(proc_root="/proc", foreign_of=lambda pid: None):
+    """The top-level "listeners" object.
+
+    status is "unavailable" when no /proc/net table could be read, "partial"
+    when any limitation applies, else "complete". An item without holders is
+    a socket whose holder was not identified, never a socket without one.
+    Only the helper's own network namespace is examined (scope).
+    """
+    summary, limitations = _listener_summary(), []
+    items, tables_read = read_listening_sockets(proc_root, summary, limitations)
+    if tables_read == 0:
+        return {"status": "unavailable", "scope": "helper_network_namespace",
+                "limitations": limitations, "summary": summary, "items": []}
+    wanted = {i["socket_inode"] for i in items if i["socket_inode"] > 0}
+    holders = find_socket_holders(wanted, proc_root, foreign_of, summary, limitations)
+    for item in items:
+        found = sorted(holders.get(item["socket_inode"], []), key=lambda h: h["pid"])
+        if len(found) > MAX_HOLDERS_PER_LISTENER:
+            summary["holders_dropped_cap"] += len(found) - MAX_HOLDERS_PER_LISTENER
+            add_limitation(limitations, "holder_cap_reached")
+            found = found[:MAX_HOLDERS_PER_LISTENER]
+        item["holders"] = [dict(h) for h in found]
+        summary["sockets_attributed" if found else "sockets_unattributed"] += 1
+    summary["sockets_reported"] = len(items)
+    return {"status": "partial" if limitations else "complete",
+            "scope": "helper_network_namespace", "limitations": limitations,
+            "summary": summary, "items": items}
+
+
+def collect_listeners_safely(foreign_of):
+    """collect_listeners, but never let listener evidence break the snapshot."""
+    try:
+        return collect_listeners("/proc", foreign_of)
+    except Exception:  # noqa: BLE001 - optional evidence must fail closed to "unavailable"
+        return {"status": "unavailable", "scope": "helper_network_namespace",
+                "limitations": ["listener_collection_failed"],
+                "summary": _listener_summary(), "items": []}
+
+
 class PayloadTooLargeError(RuntimeError):
     pass
 
 
 def serialize_snapshot(payload, summary, limitations):
-    """Serialize under the output cap, dropping only optional v2 evidence once."""
+    """Serialize under the output cap, dropping only optional evidence: unit
+    descriptions with cwd/entrypoint first, then listener items."""
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(encoded) > MAX_PAYLOAD_BYTES:
         payload.pop("units", None)
@@ -906,6 +1155,15 @@ def serialize_snapshot(payload, summary, limitations):
         add_limitation(limitations, "optional_evidence_dropped_for_size")
         payload["limitations"] = list(limitations)
         payload["coverage"] = calculate_coverage(summary, limitations)
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    listeners = payload.get("listeners")
+    if len(encoded) > MAX_PAYLOAD_BYTES and isinstance(listeners, dict) and listeners.get("items"):
+        # Then listener items, keeping status and summary; the missing items are
+        # flagged, so this can never read as an empty listener set.
+        listeners["summary"]["items_dropped_for_size"] = len(listeners.pop("items"))
+        add_limitation(listeners.setdefault("limitations", []), "items_dropped_for_size")
+        if listeners.get("status") == "complete":
+            listeners["status"] = "partial"
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(encoded) > MAX_PAYLOAD_BYTES:
         raise PayloadTooLargeError(
@@ -1066,6 +1324,20 @@ def main():
     except OSError:
         add_limitation(limitations, "proc_scan_unavailable")
 
+    # Listeners right after the process scan, so holder PIDs and start_ticks
+    # still match the process records.
+    _DEADLINE = min(time.monotonic() + LISTENER_BUDGET_SECONDS, ownership_deadline)
+
+    def foreign_of(pid):
+        if init_root is None:
+            return None
+        process_root = init_root if pid == 1 else root_identity(pid)
+        if process_root is None:
+            return None
+        return is_foreign_root(init_root, process_root)
+
+    listeners = collect_listeners_safely(foreign_of)
+
     _DEADLINE = ownership_deadline
     file_rows = collect_file_ownership(files, summary, limitations)
     _DEADLINE = final_deadline
@@ -1083,6 +1355,7 @@ def main():
         "units": units,
         "summary": summary,
         "limitations": limitations,
+        "listeners": listeners,
     }
     try:
         output = serialize_snapshot(payload, summary, limitations)

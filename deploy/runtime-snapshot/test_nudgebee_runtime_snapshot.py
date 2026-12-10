@@ -259,7 +259,7 @@ class RuntimeSnapshotHelperV2Tests(unittest.TestCase):
         root_id.assert_any_call(4242)
         process_evidence.assert_not_called()
         payload = json.loads(output[0])
-        self.assertEqual(2, payload["helper_version"])
+        self.assertEqual(3, payload["helper_version"])
         self.assertTrue(payload["processes"][0]["foreign_root"])
         self.assertEqual([], payload["files"])
         self.assertEqual(1, payload["summary"]["foreign_root_processes"])
@@ -722,7 +722,7 @@ class PhaseBudgetTests(unittest.TestCase):
         self.assertEqual(2, list(statuses.values()).count("unavailable"))
         self.assertIn("time_budget_exceeded", payload["limitations"])
         self.assertEqual("partial", payload["coverage"])
-        self.assertEqual(2, payload["helper_version"])
+        self.assertEqual(3, payload["helper_version"])
         self.assertEqual(1, payload["schema_version"])
 
 
@@ -884,7 +884,7 @@ class SystemdUnitDetectionTests(unittest.TestCase):
         self.assertNotIn("systemd_user_unit", by_pid[404])
         self.assertEqual(2, payload["summary"]["user_units_not_described"])
         self.assertEqual(1, payload["schema_version"])
-        self.assertEqual(2, payload["helper_version"])
+        self.assertEqual(3, payload["helper_version"])
 
         systemctl = [c for c in calls if c and c[0] == "systemctl"]
         self.assertTrue(systemctl, "system units are still described")
@@ -901,6 +901,469 @@ class SystemdUnitDetectionTests(unittest.TestCase):
                    "maps_read_failures": 0, "ownership_unresolved": 0,
                    "user_units_not_described": 7}
         self.assertEqual("complete", helper.calculate_coverage(summary, []))
+
+
+PROC_NET_HEADER = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
+                   "retrnsmt   uid  timeout inode\n")
+
+
+def proc_net_line(local, remote, state, inode, sl=0):
+    return (f"  {sl}: {local} {remote} {state} 00000000:00000000 00:00000000 "
+            f"00000000     0        0 {inode} 1 0000000000000000 100 0 0 10 0\n")
+
+
+def encode_v4(address, port):
+    raw = __import__("ipaddress").IPv4Address(address).packed
+    return "%08X:%04X" % (int.from_bytes(raw, __import__("sys").byteorder), port)
+
+
+def encode_v6(address, port):
+    raw = __import__("ipaddress").IPv6Address(address).packed
+    words = "".join("%08X" % int.from_bytes(raw[i:i + 4], __import__("sys").byteorder)
+                    for i in range(0, 16, 4))
+    return "%s:%04X" % (words, port)
+
+
+class FakeProc:
+    """A /proc-shaped tree in a temporary directory."""
+
+    def __init__(self, testcase):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        testcase.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        os.makedirs(os.path.join(self.root, "net"))
+
+    def table(self, name, lines):
+        with open(os.path.join(self.root, "net", name), "w") as f:
+            f.write(PROC_NET_HEADER + "".join(lines))
+
+    def process(self, pid, start_ticks, sockets=(), other_fds=0, stat=True):
+        base = os.path.join(self.root, str(pid))
+        os.makedirs(os.path.join(base, "fd"))
+        if stat:
+            with open(os.path.join(base, "stat"), "w") as f:
+                f.write(stat_fixture(start_ticks=start_ticks))
+        fd = 3
+        for inode in sockets:
+            os.symlink(f"socket:[{inode}]", os.path.join(base, "fd", str(fd)))
+            fd += 1
+        for _ in range(other_fds):
+            os.symlink("/dev/null", os.path.join(base, "fd", str(fd)))
+            fd += 1
+
+
+import os  # noqa: E402  (used by FakeProc)
+
+
+class ListenerParsingTests(unittest.TestCase):
+    def test_decodes_kernel_little_endian_addresses(self):
+        cases = [
+            ("ipv4", "0100007F:0277", ("127.0.0.1", 631)),
+            ("ipv4", "00000000:0016", ("0.0.0.0", 22)),
+            ("ipv4", "0500000A:1538", ("10.0.0.5", 5432)),
+            ("ipv6", "00000000000000000000000001000000:0050", ("::1", 80)),
+            ("ipv6", "00000000000000000000000000000000:01BB", ("::", 443)),
+            ("ipv6", "0000000000000000FFFF00000A01A8C0:1F90", ("::ffff:192.168.1.10", 8080)),
+            ("ipv6", "B80D0120000000000000000010000000:0035", ("2001:db8::10", 53)),
+        ]
+        with mock.patch.object(helper.sys, "byteorder", "little"):
+            for family, text, expected in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(expected, helper.decode_proc_net_address(text, family))
+        with mock.patch.object(helper.sys, "byteorder", "big"):
+            self.assertEqual(("127.0.0.1", 631), helper.decode_proc_net_address("7F000001:0277", "ipv4"))
+        for bad in ("0100007F", "0100007F:27", "01007F:0277", "ZZ00007F:0277"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                helper.decode_proc_net_address(bad, "ipv4")
+
+    def test_tcp_keeps_only_listen_state(self):
+        text = PROC_NET_HEADER + "".join([
+            proc_net_line(encode_v4("0.0.0.0", 22), encode_v4("0.0.0.0", 0), "0A", 1001),
+            proc_net_line(encode_v4("127.0.0.1", 5432), encode_v4("0.0.0.0", 0), "0A", 1002),
+            proc_net_line(encode_v4("10.0.0.5", 22), encode_v4("10.0.0.9", 51000), "01", 1003),
+            proc_net_line(encode_v4("10.0.0.5", 22), encode_v4("10.0.0.9", 51001), "06", 0),
+            "   9: garbage\n",
+        ])
+        items, rejected = helper.parse_proc_net_table(text, "tcp", "ipv4")
+        self.assertEqual(1, rejected)
+        self.assertEqual([("0.0.0.0", 22, 1001), ("127.0.0.1", 5432, 1002)],
+                         [(i["local_address"], i["local_port"], i["socket_inode"]) for i in items])
+        self.assertEqual({"listen"}, {i["state"] for i in items})
+        self.assertEqual({("tcp", "ipv4")}, {(i["protocol"], i["family"]) for i in items})
+
+    def test_udp_keeps_only_unconnected_sockets(self):
+        text = PROC_NET_HEADER + "".join([
+            proc_net_line(encode_v6("::", 5353), encode_v6("::", 0), "07", 2001),
+            proc_net_line(encode_v6("::1", 323), encode_v6("::", 0), "07", 2002),
+            proc_net_line(encode_v6("2001:db8::10", 40000), encode_v6("2001:db8::53", 53), "01", 2003),
+            proc_net_line(encode_v6("2001:db8::10", 40001), encode_v6("2001:db8::53", 53), "07", 2004),
+            proc_net_line(encode_v6("::ffff:10.0.0.5", 161), encode_v6("::", 0), "07", 2005),
+        ])
+        items, rejected = helper.parse_proc_net_table(text, "udp", "ipv6")
+        self.assertEqual(0, rejected)
+        self.assertEqual([("::", 5353), ("::1", 323), ("::ffff:10.0.0.5", 161)],
+                         [(i["local_address"], i["local_port"]) for i in items])
+        self.assertEqual({"unconnected"}, {i["state"] for i in items})
+
+
+class ListenerCollectionTests(unittest.TestCase):
+    def setUp(self):
+        helper._DEADLINE = None
+        self.proc = FakeProc(self)
+
+    def tearDown(self):
+        helper._DEADLINE = None
+
+    def standard_tree(self):
+        self.proc.table("tcp", [
+            proc_net_line(encode_v4("0.0.0.0", 22), encode_v4("0.0.0.0", 0), "0A", 1001),
+            proc_net_line(encode_v4("0.0.0.0", 80), encode_v4("0.0.0.0", 0), "0A", 1002),
+            proc_net_line(encode_v4("127.0.0.1", 9000), encode_v4("0.0.0.0", 0), "0A", 1003),
+            proc_net_line(encode_v4("10.0.0.5", 8443), encode_v4("0.0.0.0", 0), "0A", 1004),
+        ])
+        self.proc.table("tcp6", [
+            proc_net_line(encode_v6("::", 22), encode_v6("::", 0), "0A", 1005)])
+        self.proc.table("udp", [
+            proc_net_line(encode_v4("0.0.0.0", 68), encode_v4("0.0.0.0", 0), "07", 1006)])
+        self.proc.table("udp6", [])
+        self.proc.process(1, 1, sockets=[1001, 1005])          # socket-activated sshd
+        self.proc.process(200, 5000, sockets=[1002], other_fds=3)
+        self.proc.process(201, 5001, sockets=[1002])          # prefork worker shares the socket
+        self.proc.process(300, 7000, sockets=[1003])          # foreign root (container)
+        self.proc.process(400, 8000, other_fds=2)             # no sockets
+
+    def foreign_of(self, pid):
+        return pid == 300
+
+    def by_port(self, listeners):
+        return {(i["protocol"], i["family"], i["local_port"]): i for i in listeners["items"]}
+
+    def test_attributes_holders_including_pid1_shared_and_foreign_root(self):
+        self.standard_tree()
+        listeners = helper.collect_listeners(self.proc.root, self.foreign_of)
+        self.assertEqual("complete", listeners["status"])
+        self.assertEqual([], listeners["limitations"])
+        self.assertEqual("helper_network_namespace", listeners["scope"])
+        items = self.by_port(listeners)
+        self.assertEqual([{"pid": 1, "start_ticks": 1, "foreign_root": False}],
+                         items[("tcp", "ipv4", 22)]["holders"])
+        self.assertEqual([1], [h["pid"] for h in items[("tcp", "ipv6", 22)]["holders"]])
+        self.assertEqual([(200, 5000), (201, 5001)],
+                         [(h["pid"], h["start_ticks"]) for h in items[("tcp", "ipv4", 80)]["holders"]])
+        self.assertEqual([{"pid": 300, "start_ticks": 7000, "foreign_root": True}],
+                         items[("tcp", "ipv4", 9000)]["holders"])
+        self.assertEqual("127.0.0.1", items[("tcp", "ipv4", 9000)]["local_address"])
+        self.assertEqual([], items[("tcp", "ipv4", 8443)]["holders"], "unattributed, not dropped")
+        self.assertEqual("10.0.0.5", items[("tcp", "ipv4", 8443)]["local_address"])
+        self.assertEqual("unconnected", items[("udp", "ipv4", 68)]["state"])
+        self.assertEqual([], items[("udp", "ipv4", 68)]["holders"])
+        summary = listeners["summary"]
+        self.assertEqual((6, 6, 4, 2), (summary["sockets_seen"], summary["sockets_reported"],
+                                        summary["sockets_attributed"], summary["sockets_unattributed"]))
+        self.assertEqual(5, summary["processes_fd_scanned"])
+        self.assertEqual(0, summary["processes_fd_denied"] + summary["processes_fd_vanished"])
+
+    def test_unknown_root_comparison_omits_foreign_root(self):
+        self.standard_tree()
+        listeners = helper.collect_listeners(self.proc.root)
+        holder = self.by_port(listeners)[("tcp", "ipv4", 9000)]["holders"][0]
+        self.assertNotIn("foreign_root", holder)
+
+    def test_permission_denied_and_vanished_processes(self):
+        self.standard_tree()
+        self.proc.process(500, 9000, sockets=[1004], stat=False)   # vanished: no stat
+        real_scandir = os.scandir
+        denied_dir = os.path.join(self.proc.root, "200", "fd")
+
+        def scandir(path):
+            if path == denied_dir:
+                raise PermissionError(path)
+            return real_scandir(path)
+
+        with mock.patch.object(helper.os, "scandir", side_effect=scandir):
+            listeners = helper.collect_listeners(self.proc.root, self.foreign_of)
+        self.assertEqual("partial", listeners["status"])
+        self.assertIn("process_fd_denied", listeners["limitations"])
+        self.assertEqual(1, listeners["summary"]["processes_fd_denied"])
+        self.assertEqual(1, listeners["summary"]["processes_fd_vanished"])
+        items = self.by_port(listeners)
+        self.assertEqual([201], [h["pid"] for h in items[("tcp", "ipv4", 80)]["holders"]])
+        self.assertEqual([], items[("tcp", "ipv4", 8443)]["holders"])
+
+    def test_pid_reused_during_fd_scan_contributes_no_holder(self):
+        self.standard_tree()
+        real = helper._read_start_ticks
+        seen = {}
+
+        def start_ticks(root, pid):
+            if pid == 300:
+                seen[pid] = seen.get(pid, 0) + 1
+                return 7000 if seen[pid] == 1 else 7999
+            return real(root, pid)
+
+        with mock.patch.object(helper, "_read_start_ticks", side_effect=start_ticks):
+            listeners = helper.collect_listeners(self.proc.root, self.foreign_of)
+        self.assertEqual([], self.by_port(listeners)[("tcp", "ipv4", 9000)]["holders"])
+        self.assertEqual(1, listeners["summary"]["processes_fd_vanished"])
+
+    def test_listener_and_holder_caps(self):
+        self.standard_tree()
+        self.proc.process(202, 5002, sockets=[1002])
+        with mock.patch.object(helper, "MAX_LISTENERS", 4), \
+             mock.patch.object(helper, "MAX_HOLDERS_PER_LISTENER", 2):
+            listeners = helper.collect_listeners(self.proc.root, self.foreign_of)
+        self.assertEqual("partial", listeners["status"])
+        self.assertEqual(["listener_cap_reached", "holder_cap_reached"], listeners["limitations"])
+        summary = listeners["summary"]
+        self.assertEqual(6, summary["sockets_seen"])
+        self.assertEqual(4, summary["sockets_reported"])
+        self.assertEqual(2, summary["listeners_dropped_cap"])
+        self.assertEqual({"tcp"}, {i["protocol"] for i in listeners["items"]}, "UDP is dropped first")
+        port80 = self.by_port(listeners)[("tcp", "ipv4", 80)]
+        self.assertEqual([200, 201], [h["pid"] for h in port80["holders"]], "lowest PIDs kept")
+        self.assertEqual(1, summary["holders_dropped_cap"])
+
+    def test_fd_cap_stops_reading_a_process(self):
+        self.proc.table("tcp", [proc_net_line(encode_v4("0.0.0.0", 80), encode_v4("0.0.0.0", 0), "0A", 1002)])
+        self.proc.process(200, 5000, sockets=[1002], other_fds=10)
+        reads = []
+        real_readlink = os.readlink
+
+        def readlink(path):
+            reads.append(path)
+            return real_readlink(path)
+
+        with mock.patch.object(helper, "MAX_FDS_PER_PROCESS", 4), \
+             mock.patch.object(helper.os, "readlink", side_effect=readlink):
+            listeners = helper.collect_listeners(self.proc.root)
+        self.assertEqual(4, len(reads))
+        self.assertEqual(1, listeners["summary"]["processes_fd_cap_reached"])
+        self.assertEqual("partial", listeners["status"])
+
+    def test_time_budget_exhaustion_keeps_unattributed_items(self):
+        self.standard_tree()
+        helper._DEADLINE = helper.time.monotonic() - 1
+        listeners = helper.collect_listeners(self.proc.root, self.foreign_of)
+        self.assertEqual("partial", listeners["status"])
+        self.assertIn("time_budget_exceeded", listeners["limitations"])
+        self.assertEqual(6, len(listeners["items"]))
+        self.assertEqual([[]] * 6, [i["holders"] for i in listeners["items"]])
+        self.assertEqual(0, listeners["summary"]["processes_fd_scanned"])
+
+    def test_missing_tables_make_collection_partial_or_unavailable(self):
+        self.proc.table("tcp", [proc_net_line(encode_v4("0.0.0.0", 22), encode_v4("0.0.0.0", 0), "0A", 1001)])
+        listeners = helper.collect_listeners(self.proc.root)
+        self.assertEqual("partial", listeners["status"])
+        self.assertEqual(["proc_net_unavailable:tcp6", "proc_net_unavailable:udp",
+                          "proc_net_unavailable:udp6"], listeners["limitations"])
+        self.assertEqual(1, len(listeners["items"]))
+
+        empty = FakeProc(self)
+        listeners = helper.collect_listeners(empty.root)
+        self.assertEqual("unavailable", listeners["status"])
+        self.assertEqual([], listeners["items"])
+        self.assertEqual(4, len(listeners["limitations"]))
+
+    def test_empty_but_readable_tables_are_a_complete_empty_set(self):
+        for name in ("tcp", "tcp6", "udp", "udp6"):
+            self.proc.table(name, [])
+        listeners = helper.collect_listeners(self.proc.root)
+        self.assertEqual(("complete", []), (listeners["status"], listeners["items"]))
+
+    def test_rejected_lines_make_collection_partial(self):
+        self.proc.table("tcp", ["   0: not-an-address 00000000:0000 0A x x x x x 1\n"])
+        for name in ("tcp6", "udp", "udp6"):
+            self.proc.table(name, [])
+        listeners = helper.collect_listeners(self.proc.root)
+        self.assertEqual("partial", listeners["status"])
+        self.assertIn("proc_net_lines_rejected", listeners["limitations"])
+        self.assertEqual(1, listeners["summary"]["lines_rejected"])
+
+    def test_unexpected_failure_is_unavailable_not_fatal(self):
+        with mock.patch.object(helper, "collect_listeners", side_effect=RuntimeError("boom")):
+            listeners = helper.collect_listeners_safely(lambda pid: None)
+        self.assertEqual("unavailable", listeners["status"])
+        self.assertEqual(["listener_collection_failed"], listeners["limitations"])
+        self.assertEqual([], listeners["items"])
+
+
+class ListenerPayloadTests(unittest.TestCase):
+    def payload(self, listener_items):
+        summary = {"processes_denied": 0, "processes_vanished_during_scan": 0,
+                   "maps_read_failures": 0, "ownership_unresolved": 0}
+        limitations = []
+        return summary, limitations, {
+            "schema_version": 1, "helper_version": 3, "coverage": "complete",
+            "processes": [{"pid": 7, "cwd": "/opt/" + "c" * 300, "executable_path": "/usr/bin/x"}],
+            "files": [], "units": {"a.service": {"description": "u" * 300}},
+            "summary": summary, "limitations": limitations,
+            "listeners": {"status": "complete", "scope": "helper_network_namespace",
+                          "limitations": [], "summary": {"sockets_reported": len(listener_items)},
+                          "items": listener_items},
+        }
+
+    def items(self, count):
+        return [{"protocol": "tcp", "family": "ipv4", "local_address": "0.0.0.0",
+                 "local_port": 1000 + i, "state": "listen", "socket_inode": 5000 + i,
+                 "holders": [{"pid": 10 + i, "start_ticks": 1, "foreign_root": False}]}
+                for i in range(count)]
+
+    def test_units_and_cwd_are_dropped_before_listener_items(self):
+        summary, limitations, payload = self.payload(self.items(3))
+        size_without_optional = len(json.dumps(payload)) - 300 - 300
+        old = helper.MAX_PAYLOAD_BYTES
+        helper.MAX_PAYLOAD_BYTES = size_without_optional
+        try:
+            decoded = json.loads(helper.serialize_snapshot(payload, summary, limitations))
+        finally:
+            helper.MAX_PAYLOAD_BYTES = old
+        self.assertNotIn("units", decoded)
+        self.assertNotIn("cwd", decoded["processes"][0])
+        self.assertEqual(3, len(decoded["listeners"]["items"]), "listener items kept while they fit")
+        self.assertEqual("complete", decoded["listeners"]["status"])
+
+    def test_listener_items_dropped_last_keep_status_and_summary(self):
+        summary, limitations, payload = self.payload(self.items(200))
+        old = helper.MAX_PAYLOAD_BYTES
+        helper.MAX_PAYLOAD_BYTES = 2000
+        try:
+            decoded = json.loads(helper.serialize_snapshot(payload, summary, limitations))
+        finally:
+            helper.MAX_PAYLOAD_BYTES = old
+        listeners = decoded["listeners"]
+        self.assertNotIn("items", listeners, "dropped items must not read as an empty set")
+        self.assertEqual("partial", listeners["status"])
+        self.assertIn("items_dropped_for_size", listeners["limitations"])
+        self.assertEqual(200, listeners["summary"]["items_dropped_for_size"])
+        self.assertEqual(200, listeners["summary"]["sockets_reported"])
+        self.assertIn("optional_evidence_dropped_for_size", decoded["limitations"])
+        self.assertEqual("partial", decoded["coverage"])
+        self.assertEqual(7, decoded["processes"][0]["pid"], "core evidence kept")
+
+    def test_core_payload_still_fails_closed_with_listeners(self):
+        summary, limitations, payload = self.payload(self.items(2))
+        payload["files"] = ["core-" * 200]
+        old = helper.MAX_PAYLOAD_BYTES
+        helper.MAX_PAYLOAD_BYTES = 500
+        try:
+            with self.assertRaises(helper.PayloadTooLargeError):
+                helper.serialize_snapshot(payload, summary, limitations)
+        finally:
+            helper.MAX_PAYLOAD_BYTES = old
+
+
+class ListenerMainTests(unittest.TestCase):
+    """main() end to end with listener evidence; /proc is faked by path."""
+
+    def setUp(self):
+        helper._DEADLINE = None
+        helper._PKG_DETAIL_CACHE.clear()
+        helper._DPKG_READY = None
+
+    def run_main(self, net_tables):
+        from contextlib import ExitStack
+        from io import StringIO
+        import builtins
+
+        class Entry:
+            def __init__(self, name):
+                self.name = name
+
+        class Dir:
+            def __init__(self, names):
+                self.names = names
+
+            def __iter__(self):
+                return iter([Entry(n) for n in self.names])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        texts = {
+            "/proc/sys/kernel/random/boot_id": "boot",
+            "/proc/4242/comm": "container-app\n",
+            "/proc/4242/cgroup": "0::/system.slice/container-app.service\n",
+            "/proc/4242/stat": stat_fixture(start_ticks=31337),
+            "/proc/1/stat": stat_fixture(start_ticks=1),
+            "/proc/1/comm": "systemd\n",
+            "/proc/1/cgroup": "0::/init.scope\n",
+            "/proc/1/maps": "",
+        }
+        texts.update({"/proc/net/" + name: PROC_NET_HEADER + "".join(lines)
+                      for name, lines in net_tables.items()})
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if path in texts:
+                return StringIO(texts[path])
+            if str(path).startswith("/proc/"):
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        dirs = {"/proc": ["1", "4242"], "/proc/1/fd": ["3"], "/proc/4242/fd": ["4"]}
+        links = {"/proc/1/exe": "/usr/lib/systemd/systemd", "/proc/4242/exe": "/usr/bin/container-app",
+                 "/proc/1/fd/3": "socket:[777]", "/proc/4242/fd/4": "socket:[555]"}
+
+        def fake_scandir(path):
+            if path in dirs:
+                return Dir(dirs[path])
+            raise FileNotFoundError(path)
+
+        def fake_readlink(path):
+            if path in links:
+                return links[path]
+            raise FileNotFoundError(path)
+
+        output = []
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(helper.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(helper.os, "scandir", side_effect=fake_scandir))
+            stack.enter_context(mock.patch.object(helper.os, "readlink", side_effect=fake_readlink))
+            stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+            stack.enter_context(mock.patch.object(
+                helper, "root_identity", side_effect=lambda pid: (8, 1) if pid == 1 else (0, 2)))
+            stack.enter_context(mock.patch.object(helper, "process_evidence", return_value={}))
+            stack.enter_context(mock.patch.object(helper, "run", return_value=(127, "")))
+            mock_sys = stack.enter_context(mock.patch.object(helper, "sys"))
+            stack.enter_context(mock.patch("builtins.print", side_effect=lambda value: output.append(value)))
+            mock_sys.argv = ["nudgebee-runtime-snapshot"]
+            mock_sys.stderr = StringIO()
+            mock_sys.byteorder = __import__("sys").byteorder
+            self.assertEqual(0, helper.main())
+        return json.loads(output[0])
+
+    def test_foreign_root_listener_is_reported_without_host_attribution(self):
+        payload = self.run_main({
+            "tcp": [proc_net_line(encode_v4("0.0.0.0", 8080), encode_v4("0.0.0.0", 0), "0A", 555),
+                    proc_net_line(encode_v4("0.0.0.0", 22), encode_v4("0.0.0.0", 0), "0A", 777)],
+            "tcp6": [], "udp": [], "udp6": []})
+        self.assertEqual((1, 3), (payload["schema_version"], payload["helper_version"]))
+        listeners = payload["listeners"]
+        self.assertEqual("complete", listeners["status"])
+        by_port = {i["local_port"]: i for i in listeners["items"]}
+        self.assertEqual([{"pid": 4242, "start_ticks": 31337, "foreign_root": True}], by_port[8080]["holders"])
+        self.assertEqual([{"pid": 1, "start_ticks": 1, "foreign_root": False}], by_port[22]["holders"])
+        process = {p["pid"]: p for p in payload["processes"]}[4242]
+        self.assertTrue(process["foreign_root"])
+        self.assertEqual("container-app.service", process["systemd_unit"])
+        self.assertNotIn("/usr/bin/container-app", [f["path"] for f in payload["files"]],
+                         "a foreign-root holder gets no host package file")
+
+    def test_old_style_output_is_unchanged_when_listeners_are_unavailable(self):
+        payload = self.run_main({})
+        self.assertEqual({"schema_version", "helper_version", "observed_at", "boot_id", "coverage",
+                          "processes", "files", "units", "summary", "limitations", "listeners"},
+                         set(payload))
+        self.assertEqual("unavailable", payload["listeners"]["status"])
+        self.assertEqual([], payload["listeners"]["items"])
+        # Listener gaps never change the package-evidence coverage or limitations.
+        self.assertFalse([l for l in payload["limitations"] if "proc_net" in l or "listener" in l])
+        self.assertEqual(2, payload["summary"]["processes_collected"])
+        self.assertNotIn("sockets_seen", payload["summary"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
