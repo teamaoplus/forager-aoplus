@@ -725,6 +725,183 @@ class PhaseBudgetTests(unittest.TestCase):
         self.assertEqual(2, payload["helper_version"])
         self.assertEqual(1, payload["schema_version"])
 
+
+USER_SLICE = "/user.slice/user-{uid}.slice/user@{uid}.service"
+
+
+class SystemdUnitDetectionTests(unittest.TestCase):
+    def setUp(self):
+        helper._DEADLINE = None
+        helper._PKG_DETAIL_CACHE.clear()
+        helper._DPKG_READY = None
+
+    def test_systemd_unit_keeps_existing_behaviour(self):
+        cases = [
+            (["/system.slice/nginx.service"], "nginx.service"),
+            (["/system.slice/docker.service/payload"], "docker.service"),
+            ([USER_SLICE.format(uid=1000) + "/app.slice/example.service"], "user@1000.service"),
+            ([USER_SLICE.format(uid=1000) + "/init.scope"], "user@1000.service"),
+            (["/user.slice/user-1000.slice/session-3.scope"], None),
+            (["/init.scope"], None),
+            (["/system.slice/a.service/b.service"], "a.service"),
+            # cgroup v1: first line with a .service wins
+            (["/", "/system.slice", "/system.slice/cron.service"], "cron.service"),
+            ([], None),
+        ]
+        for cgroups, expected in cases:
+            with self.subTest(cgroups=cgroups):
+                self.assertEqual(expected, helper.systemd_unit(cgroups))
+
+    def test_system_service_gets_no_user_fields(self):
+        self.assertEqual({}, helper.systemd_user_evidence(["/system.slice/nginx.service"]))
+        self.assertEqual({}, helper.systemd_user_evidence(["/system.slice/cron.service", "/system.slice"]))
+
+    def test_recognised_user_services(self):
+        cases = [
+            (USER_SLICE.format(uid=1000) + "/example.service", "example.service"),
+            (USER_SLICE.format(uid=1000) + "/app.slice/example.service", "example.service"),
+            (USER_SLICE.format(uid=1000) + "/app.slice/app-gnome.slice/dbus-broker.service", "dbus-broker.service"),
+            (USER_SLICE.format(uid=1000) + "/session.slice/pipewire.service", "pipewire.service"),
+        ]
+        for path, unit in cases:
+            with self.subTest(path=path):
+                self.assertEqual({"systemd_user_unit": unit, "systemd_user_manager": "user@1000.service"},
+                                 helper.systemd_user_evidence([path]))
+                self.assertEqual("user@1000.service", helper.systemd_unit([path]))
+
+    def test_user_manager_init_scope_and_session_scopes_attribute_nothing(self):
+        for path in (USER_SLICE.format(uid=1000) + "/init.scope",
+                     USER_SLICE.format(uid=1000) + "/app.slice/app-firefox-1234.scope",
+                     "/user.slice/user-1000.slice/session-3.scope",
+                     "/user.slice/user-1000.slice"):
+            with self.subTest(path=path):
+                self.assertEqual({}, helper.systemd_user_evidence([path]))
+
+    def test_nested_and_ambiguous_paths_attribute_nothing(self):
+        ambiguous = [
+            "/system.slice/a.service/b.service",
+            USER_SLICE.format(uid=1000) + "/app.slice/a.service/b.service",
+            USER_SLICE.format(uid=1000) + "/example.service/payload",
+            USER_SLICE.format(uid=1000) + "/odd/example.service",
+            "/system.slice/container.service" + USER_SLICE.format(uid=1000) + "/x.service",
+        ]
+        for path in ambiguous:
+            with self.subTest(path=path):
+                self.assertEqual({"systemd_unit_ambiguous": True}, helper.systemd_user_evidence([path]))
+        # Two cgroup lines that disagree are ambiguous too.
+        self.assertEqual({"systemd_unit_ambiguous": True}, helper.systemd_user_evidence([
+            USER_SLICE.format(uid=1000) + "/a.service", USER_SLICE.format(uid=1000) + "/b.service"]))
+        # Agreeing duplicate lines (cgroup v1 hierarchies) are not.
+        path = USER_SLICE.format(uid=1000) + "/a.service"
+        self.assertEqual("a.service", helper.systemd_user_evidence([path, path])["systemd_user_unit"])
+
+    def test_same_named_service_for_two_users_stays_distinct(self):
+        processes = [
+            dict(helper.systemd_user_evidence([USER_SLICE.format(uid=uid) + "/app.slice/sync.service"]))
+            for uid in (1000, 1001, 1001)
+        ]
+        self.assertEqual(["user@1000.service", "user@1001.service", "user@1001.service"],
+                         [p["systemd_user_manager"] for p in processes])
+        self.assertEqual({"sync.service"}, {p["systemd_user_unit"] for p in processes})
+        self.assertEqual(2, helper.count_user_units(processes))
+        self.assertEqual(0, helper.count_user_units([{"systemd_unit": "nginx.service"},
+                                                     {"systemd_unit_ambiguous": True}]))
+
+    def test_main_reports_user_units_without_systemctl_user(self):
+        class Entry:
+            def __init__(self, name):
+                self.name = name
+
+        class Scan:
+            def __iter__(self):
+                return iter([Entry("101"), Entry("202"), Entry("303"), Entry("404")])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        from contextlib import ExitStack
+        from io import StringIO
+        import builtins
+
+        cgroups = {
+            "101": "0::/system.slice/nginx.service\n",
+            "202": "0::" + USER_SLICE.format(uid=1000) + "/app.slice/sync.service\n",
+            "303": "0::" + USER_SLICE.format(uid=1001) + "/app.slice/sync.service\n",
+            "404": "0::/system.slice/a.service/b.service\n",
+        }
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if path == "/proc/sys/kernel/random/boot_id":
+                return StringIO("boot")
+            parts = path.split("/")
+            if len(parts) == 4 and parts[1] == "proc" and parts[2] in cgroups:
+                pid, leaf = parts[2], parts[3]
+                if leaf == "comm":
+                    return StringIO("proc" + pid + "\n")
+                if leaf == "cgroup":
+                    return StringIO(cgroups[pid])
+                if leaf == "maps":
+                    return StringIO("")
+            return real_open(path, *args, **kwargs)
+
+        calls = []
+
+        def fake_run(args):
+            calls.append(list(args))
+            return 127, ""
+
+        output = []
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(helper.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(helper.os, "scandir", return_value=Scan()))
+            stack.enter_context(mock.patch.object(helper, "root_identity", return_value=(8, 1)))
+            stack.enter_context(mock.patch.object(helper.os, "readlink",
+                                                  side_effect=lambda p: "/usr/bin/" + p.split("/")[2]))
+            stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+            stack.enter_context(mock.patch.object(helper, "process_evidence", return_value={}))
+            stack.enter_context(mock.patch.object(helper, "run", side_effect=fake_run))
+            mock_sys = stack.enter_context(mock.patch.object(helper, "sys"))
+            stack.enter_context(mock.patch("builtins.print", side_effect=lambda value: output.append(value)))
+            mock_sys.argv = ["nudgebee-runtime-snapshot"]
+            mock_sys.stderr = StringIO()
+            self.assertEqual(0, helper.main())
+
+        payload = json.loads(output[0])
+        by_pid = {p["pid"]: p for p in payload["processes"]}
+        self.assertEqual("nginx.service", by_pid[101]["systemd_unit"])
+        self.assertNotIn("systemd_user_unit", by_pid[101])
+        self.assertNotIn("systemd_unit_ambiguous", by_pid[101])
+        for pid, manager in ((202, "user@1000.service"), (303, "user@1001.service")):
+            self.assertEqual(manager, by_pid[pid]["systemd_unit"], "systemd_unit keeps its meaning")
+            self.assertEqual(manager, by_pid[pid]["systemd_user_manager"])
+            self.assertEqual("sync.service", by_pid[pid]["systemd_user_unit"])
+        self.assertTrue(by_pid[404]["systemd_unit_ambiguous"])
+        self.assertEqual("a.service", by_pid[404]["systemd_unit"])
+        self.assertNotIn("systemd_user_unit", by_pid[404])
+        self.assertEqual(2, payload["summary"]["user_units_not_described"])
+        self.assertEqual(1, payload["schema_version"])
+        self.assertEqual(2, payload["helper_version"])
+
+        systemctl = [c for c in calls if c and c[0] == "systemctl"]
+        self.assertTrue(systemctl, "system units are still described")
+        self.assertFalse([c for c in calls if "--user" in c], "systemctl --user must never run")
+        self.assertEqual({"a.service", "nginx.service", "user@1000.service", "user@1001.service"},
+                         {c[-1] for c in systemctl})
+        # B1 path still used: one batched dpkg -S for the four executables.
+        searches = [c for c in calls if c[:3] == ["dpkg-query", "-S", "--"]]
+        self.assertEqual([["dpkg-query", "-S", "--", "/usr/bin/101", "/usr/bin/202",
+                           "/usr/bin/303", "/usr/bin/404"]], searches)
+
+    def test_user_unit_counter_does_not_affect_coverage(self):
+        summary = {"processes_denied": 0, "processes_vanished_during_scan": 0,
+                   "maps_read_failures": 0, "ownership_unresolved": 0,
+                   "user_units_not_described": 7}
+        self.assertEqual("complete", helper.calculate_coverage(summary, []))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

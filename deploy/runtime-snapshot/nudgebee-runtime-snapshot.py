@@ -460,6 +460,71 @@ def systemd_unit(cgroups):
     return None
 
 
+_USER_MANAGER = re.compile(r"user@\d+\.service")
+
+
+def _cgroup_user_unit(path):
+    """Interpret one cgroup path: None (no service in it), "ambiguous", or a
+    (user_manager, user_unit) tuple -- user_unit is None when the path is the
+    user manager itself or a scope under it (init.scope, app-*.scope).
+
+    A user service is recognised only in the exact systemd layout
+    user@<uid>.service/(<slice>/)*<name>.service, with the service as the last
+    segment. Any other nesting -- a .service inside another .service, a
+    non-slice segment between the manager and the service, or sub-cgroups
+    below the user service -- is ambiguous and attributes nothing.
+    """
+    segments = [seg for seg in path.split("/") if seg]
+    services = [i for i, seg in enumerate(segments) if seg.endswith(".service")]
+    if not services:
+        return None
+    first = services[0]
+    if not _USER_MANAGER.fullmatch(segments[first]):
+        return "ambiguous" if len(services) > 1 else None
+    manager = segments[first]
+    if len(services) == 1:
+        return (manager, None)
+    if len(services) > 2:
+        return "ambiguous"
+    unit = services[1]
+    if unit != len(segments) - 1:
+        return "ambiguous"
+    if not all(seg.endswith(".slice") for seg in segments[first + 1:unit]):
+        return "ambiguous"
+    return (manager, segments[unit])
+
+
+def systemd_user_evidence(cgroups):
+    """Optional process fields for systemd user services, from cgroup paths.
+
+    systemd_unit keeps its meaning (the first .service, user@<uid>.service for
+    a user service); these fields are additive. When the cgroup lines disagree
+    or the layout is not the recognised one, only systemd_unit_ambiguous is
+    reported.
+    """
+    seen = set()
+    for path in cgroups:
+        found = _cgroup_user_unit(path)
+        if found is not None:
+            seen.add(found)
+    if not seen:
+        return {}
+    if "ambiguous" in seen or len(seen) > 1:
+        return {"systemd_unit_ambiguous": True}
+    manager, unit = seen.pop()
+    if unit is None:
+        return {}
+    return {"systemd_user_unit": clip(unit), "systemd_user_manager": clip(manager)}
+
+
+def count_user_units(processes):
+    """Distinct (user manager, user unit) pairs observed. None is described:
+    that would need `systemctl --user` inside each user's manager, which the
+    helper deliberately never does."""
+    return len({(p["systemd_user_manager"], p["systemd_user_unit"]) for p in processes
+                if p.get("systemd_user_unit") and p.get("systemd_user_manager")})
+
+
 _UNIT_PROPS = ("LoadState", "FragmentPath", "DropInPaths", "ExecStart",
                "WorkingDirectory", "User", "Type", "Description")
 
@@ -873,6 +938,7 @@ def main():
         "entrypoints_derived": 0,
         "units_described": 0,
         "units_unavailable": 0,
+        "user_units_not_described": 0,
         "maps_read_failures": 0,
         "unique_files_seen": 0,
         "ownership_resolved": 0,
@@ -934,6 +1000,7 @@ def main():
                         "systemd_unit": systemd_unit(cgroups),
                         "mapped_library_paths": [],
                     }
+                    process.update(systemd_user_evidence(cgroups))
 
                     process_root = init_root if pid == 1 else root_identity(pid)
                     foreign = is_foreign_root(init_root, process_root)
@@ -1003,6 +1070,7 @@ def main():
     file_rows = collect_file_ownership(files, summary, limitations)
     _DEADLINE = final_deadline
     units = collect_unit_descriptions(processes, summary, limitations)
+    summary["user_units_not_described"] = count_user_units(processes)
 
     payload = {
         "schema_version": 1,
