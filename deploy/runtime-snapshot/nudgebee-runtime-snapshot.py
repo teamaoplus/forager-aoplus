@@ -21,7 +21,17 @@ MAX_FIELD = 512                 # longest single string reported from the VM
 MAX_UNITS = 256                 # systemd units described per snapshot
 MAX_PAYLOAD_BYTES = 900000      # stay below Forager's default 1 MB output cap
 TIME_BUDGET_SECONDS = 150       # Nudgebee kills the helper at 180 s
-_DEADLINE = None
+# The total budget is split into phases so that one slow phase cannot starve
+# the next: the process scan may use at most PROCESS_SCAN_BUDGET_SECONDS, and
+# package ownership must stop UNIT_DESCRIPTION_RESERVE_SECONDS before the
+# end, so unit descriptions always keep that much time (plus anything the
+# earlier phases left unused).
+PROCESS_SCAN_BUDGET_SECONDS = 60
+UNIT_DESCRIPTION_RESERVE_SECONDS = 30
+SUBPROCESS_TIMEOUT_SECONDS = 20     # per call, never beyond the current phase deadline
+DPKG_BATCH_MAX_PATHS = 256          # paths per dpkg-query -S call
+DPKG_BATCH_MAX_ARG_BYTES = 64 * 1024
+_DEADLINE = None                    # deadline of the phase currently running
 
 
 # Linux PF_KTHREAD flag from include/linux/sched.h. Kernel threads do not
@@ -416,10 +426,27 @@ def process_evidence(pid, exe):
     return out
 
 
+def phase_deadlines(start):
+    """(process_scan, ownership, final) monotonic deadlines for a run started at start."""
+    final = start + TIME_BUDGET_SECONDS
+    ownership = final - UNIT_DESCRIPTION_RESERVE_SECONDS
+    return min(start + PROCESS_SCAN_BUDGET_SECONDS, ownership), ownership, final
+
+
+def call_timeout():
+    """Seconds one subprocess may run: SUBPROCESS_TIMEOUT_SECONDS, cut to what is
+    left of the current phase (never below one second; callers check the budget
+    before starting a call)."""
+    if _DEADLINE is None:
+        return SUBPROCESS_TIMEOUT_SECONDS
+    remaining = _DEADLINE - time.monotonic()
+    return max(1.0, min(float(SUBPROCESS_TIMEOUT_SECONDS), remaining))
+
+
 def run(args):
     try:
         p = subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=8, check=False)
+                           stderr=subprocess.PIPE, timeout=call_timeout(), check=False)
         return p.returncode, p.stdout
     except (OSError, subprocess.TimeoutExpired):
         return 127, ""
@@ -446,12 +473,14 @@ def parse_systemctl_show(text):
     return props
 
 
-def describe_unit(unit):
+def describe_unit(unit, resolve_ownership=True):
     """Facts about one systemd unit from `systemctl show`, or None.
 
     ExecStart is reported as the executable PATH only; its argument vector is
     never kept. Ownership describes the unit file itself, resolved through
     realpath so merged-/usr aliases (/lib vs /usr/lib) match dpkg's records.
+    With resolve_ownership=False the path to look up is left in the internal
+    "_fragment_lookup_path" key, so the caller can batch the lookups.
     """
     args = ["systemctl", "show", "--no-pager"]
     for prop in _UNIT_PROPS:
@@ -469,10 +498,10 @@ def describe_unit(unit):
         real = os.path.realpath(fragment)
         if real != fragment:
             info["fragment_real_path"] = clip(real)
-        row = owner_for(real)
-        info["fragment_ownership_status"] = row["ownership_status"]
-        if row["owners"]:
-            info["fragment_owners"] = row["owners"]
+        if resolve_ownership:
+            apply_fragment_ownership(info, owner_for(real))
+        else:
+            info["_fragment_lookup_path"] = real
     drop_ins = [clip(p) for p in props.get("DropInPaths", "").split() if p][:16]
     if drop_ins:
         info["drop_in_paths"] = drop_ins
@@ -484,6 +513,12 @@ def describe_unit(unit):
         if props.get(key):
             info[field] = clip(props[key])
     return info
+
+
+def apply_fragment_ownership(info, row):
+    info["fragment_ownership_status"] = row["ownership_status"]
+    if row["owners"]:
+        info["fragment_owners"] = row["owners"]
 
 
 _DPKG_READY = None
@@ -510,21 +545,11 @@ _DPKG_DETAIL_FORMAT = ("-f=${binary:Package}\t${Version}\t${Architecture}\t${sou
                        "\t${source:Version}\t${Section}\t${Priority}\t${Essential}\n")
 
 
-def package_owner(package):
-    """Owner record for one package, from dpkg-query -W. Returns (status, owner)
-    where status is "ok", "unavailable" or "error". Successful lookups are cached
-    because the same package owns many files; failures are never cached."""
-    cached = _PKG_DETAIL_CACHE.get(package)
-    if cached is not None:
-        return "ok", dict(cached)
-    rc, detail = run(["dpkg-query", "-W", _DPKG_DETAIL_FORMAT, package])
-    if rc == 127:
-        return "unavailable", None
-    if rc != 0:
-        return "error", None
-    fields = detail.rstrip("\n").split("\t")
-    if len(fields) != 8:
-        return "error", None
+def parse_package_detail(line):
+    """Owner record from one _DPKG_DETAIL_FORMAT line, or None if malformed."""
+    fields = line.rstrip("\n").split("\t")
+    if len(fields) != 8 or not fields[0]:
+        return None
     name, version, arch, source_name, source_version, section, priority, essential = fields
     # Nudgebee's existing DEB inventory parser keeps the epoch inline in
     # Version and leaves the separate vm_package epoch column NULL. Mirror
@@ -538,59 +563,205 @@ def package_owner(package):
         owner["priority"] = priority
     if essential.strip().lower() == "yes":
         owner["essential"] = True
+    return owner
+
+
+def package_owner(package):
+    """Owner record for one package, from dpkg-query -W. Returns (status, owner)
+    where status is "ok", "unavailable" or "error". Successful lookups are cached
+    because the same package owns many files; failures are never cached."""
+    cached = _PKG_DETAIL_CACHE.get(package)
+    if cached is not None:
+        return "ok", dict(cached)
+    rc, detail = run(["dpkg-query", "-W", _DPKG_DETAIL_FORMAT, package])
+    if rc == 127:
+        return "unavailable", None
+    if rc != 0:
+        return "error", None
+    owner = parse_package_detail(detail)
+    if owner is None:
+        return "error", None
     _PKG_DETAIL_CACHE[package] = owner
     return "ok", dict(owner)
 
 
-def owner_for(path):
-    # Deleted mappings are intentionally unresolved: dpkg owns the current
-    # pathname, which may not be the inode still mapped by the process.
-    if path.endswith(" (deleted)"):
-        return {"path": path, "roles": [], "deleted": True,
-                "ownership_status": "unavailable", "owners": []}
-    rc, out = run(["dpkg-query", "-S", "--", path])
-    if rc == 127:
-        return {"path": path, "roles": [], "deleted": False,
-                "ownership_status": "unavailable", "owners": []}
-    if rc == 1:
-        # dpkg-query documents exit status 1 for a query that found nothing. For
-        # this single exact-path lookup that is a positive observation (the path
-        # is not owned by a package) -- but only if the database is readable.
-        if not dpkg_database_ready():
-            return {"path": path, "roles": [], "deleted": False,
-                    "ownership_status": "unavailable", "owners": []}
-        return {"path": path, "roles": [], "deleted": False,
-                "ownership_status": "unowned", "owners": []}
-    if rc != 0:
-        # Exit status 2 is fatal/unrecoverable (for example, a dpkg database
-        # error); never turn it into a known-unowned result.
-        return {"path": path, "roles": [], "deleted": False,
-                "ownership_status": "error", "owners": []}
-    owners = []
-    detail_error = False
-    detail_unavailable = False
-    for line in out.splitlines():
+def package_owners(packages):
+    """{package: (status, owner)} with one batched dpkg-query -W for the
+    packages not already cached.
+
+    Batch output lines are keyed by ${binary:Package}, the same name form
+    dpkg-query -S reports. Any package the batch did not return (name form
+    differs, malformed line, failed call) falls back to the single-package
+    lookup, so the batch can only save calls, never change an answer -- except
+    a timed-out or missing dpkg-query (127), which marks the rest unavailable
+    rather than repeating the wait once per package.
+    """
+    result = {}
+    missing = [p for p in packages if p not in _PKG_DETAIL_CACHE]
+    if missing:
+        rc, out = run(["dpkg-query", "-W", _DPKG_DETAIL_FORMAT] + missing)
+        if rc == 127:
+            for package in missing:
+                result[package] = ("unavailable", None)
+        elif rc in (0, 1):
+            # 1 = some pattern matched nothing; the lines printed are still valid.
+            for line in out.splitlines():
+                owner = parse_package_detail(line)
+                if owner is not None:
+                    _PKG_DETAIL_CACHE[owner["name"]] = owner
+    for package in packages:
+        if package not in result:
+            result[package] = package_owner(package)
+    return result
+
+
+_GLOB_CHARS = frozenset("*?[\\")
+
+
+def ownership_row(path, status, owners=None):
+    return {"path": path, "roles": [], "deleted": path.endswith(" (deleted)"),
+            "ownership_status": status, "owners": owners or []}
+
+
+def dpkg_search_pattern(path):
+    """dpkg-query -S treats an argument containing * ? [ or \\ as a glob
+    pattern; backslash-escape those characters so it matches only this path."""
+    if not any(c in _GLOB_CHARS for c in path):
+        return path
+    return "".join("\\" + c if c in _GLOB_CHARS else c for c in path)
+
+
+def parse_dpkg_search_output(text):
+    """({path: [package, ...]}, {diverted path, ...}) from dpkg-query -S output.
+
+    Owner lines are "pkg-a, pkg-b: /path". Diversion lines ("diversion by
+    PKG from: /path", "diversion by PKG to: /path", "local diversion from: /path")
+    describe dpkg-divert state, not ownership: they are never read as package
+    names, only their path is recorded. Any line whose package field is not a
+    list of package names is skipped.
+    """
+    owned, diverted = {}, set()
+    for line in text.splitlines():
+        if line.startswith("diversion by ") or line.startswith("local diversion "):
+            if ": " in line:
+                diverted.add(line.split(": ", 1)[1])
+            continue
         if ": " not in line:
             continue
-        package_field = line.split(": ", 1)[0]
-        for package in package_field.split(", "):
-            state, owner = package_owner(package)
+        package_field, path = line.split(": ", 1)
+        packages = package_field.split(", ")
+        if not path or any(not p or " " in p for p in packages):
+            continue
+        names = owned.setdefault(path, [])
+        for package in packages:
+            if package not in names:
+                names.append(package)
+    return owned, diverted
+
+
+def ownership_queries(paths):
+    """Plan the dpkg-query -S calls for paths: (immediate_rows, chunks).
+
+    Deleted mappings are intentionally unresolved: dpkg owns the current
+    pathname, which may not be the inode still mapped by the process. A path
+    containing a newline cannot be matched back from dpkg's line output. Paths
+    with glob characters are queried alone, so an escaping mistake could never
+    attribute another path's owner. The rest are batched by count and bytes.
+    """
+    immediate, single, batchable = {}, [], []
+    for path in paths:
+        if path in immediate:
+            continue
+        if path.endswith(" (deleted)") or "\n" in path:
+            immediate[path] = ownership_row(path, "unavailable")
+        elif any(c in _GLOB_CHARS for c in path):
+            single.append(path)
+        else:
+            batchable.append(path)
+    chunks = [[path] for path in dict.fromkeys(single)]
+    chunk, size = [], 0
+    for path in dict.fromkeys(batchable):
+        length = len(path.encode("utf-8", "surrogateescape")) + 1
+        if chunk and (len(chunk) >= DPKG_BATCH_MAX_PATHS or size + length > DPKG_BATCH_MAX_ARG_BYTES):
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append(path)
+        size += length
+    if chunk:
+        chunks.append(chunk)
+    return immediate, chunks
+
+
+def resolve_ownership_chunk(chunk):
+    """{path: row} for one dpkg-query -S call over the paths in chunk."""
+    rc, out = run(["dpkg-query", "-S", "--"] + [dpkg_search_pattern(p) for p in chunk])
+    if rc == 127:
+        return {path: ownership_row(path, "unavailable") for path in chunk}
+    if rc not in (0, 1):
+        # Exit status 2 is fatal/unrecoverable (for example, a dpkg database
+        # error); never turn it into a known-unowned result.
+        return {path: ownership_row(path, "error") for path in chunk}
+    owned, diverted = parse_dpkg_search_output(out)
+    details = package_owners(sorted({pkg for path in chunk for pkg in owned.get(path, [])}))
+    rows = {}
+    for path in chunk:
+        packages = owned.get(path)
+        if not packages:
+            if rc == 1 or path in diverted:
+                # dpkg-query documents exit status 1 for a query that found
+                # nothing for at least one argument. For an exact path with no
+                # owner line that is a positive observation (the path is not
+                # owned by a package) -- but only if the database is readable.
+                # A diverted path with no owner line is the same observation:
+                # dpkg prints its diversion and then every owner, and exits 0
+                # (verified on dpkg 1.23.7), so it must not depend on whether
+                # another path in the same call was missing.
+                status = "unowned" if dpkg_database_ready() else "unavailable"
+            else:
+                # Success, yet no owner line for this path: not an observation.
+                status = "error"
+            rows[path] = ownership_row(path, status)
+            continue
+        owners = []
+        detail_error = False
+        detail_unavailable = False
+        for package in packages:
+            state, owner = details[package]
             if state == "unavailable":
                 detail_unavailable = True
             elif state == "error":
                 detail_error = True
             else:
                 owners.append(owner)
-    if detail_unavailable:
-        status = "unavailable"
-    elif detail_error or not owners:
-        # A partially failed detail lookup cannot safely be called resolved,
-        # even when another package owner was returned successfully.
-        status = "error"
-    else:
-        status = "resolved"
-    return {"path": path, "roles": [], "deleted": False,
-            "ownership_status": status, "owners": owners}
+        if detail_unavailable:
+            status = "unavailable"
+        elif detail_error or not owners:
+            # A partially failed detail lookup cannot safely be called resolved,
+            # even when another package owner was returned successfully.
+            status = "error"
+        else:
+            status = "resolved"
+        rows[path] = ownership_row(path, status, owners)
+    return rows
+
+
+def resolve_ownership(paths, limitations):
+    """{path: row} for every path, using as few dpkg-query calls as possible.
+    Chunks not started before the current phase deadline are "unavailable"."""
+    rows, chunks = ownership_queries(paths)
+    for index, chunk in enumerate(chunks):
+        if over_budget():
+            add_limitation(limitations, "time_budget_exceeded")
+            for pending in chunks[index:]:
+                for path in pending:
+                    rows[path] = ownership_row(path, "unavailable")
+            break
+        rows.update(resolve_ownership_chunk(chunk))
+    return rows
+
+
+def owner_for(path):
+    return resolve_ownership([path], [])[path]
 
 
 def add_limitation(limitations, name):
@@ -605,25 +776,13 @@ def calculate_coverage(summary, limitations):
         "ownership_unresolved")) and not limitations else "partial"
 
 
-def unavailable_file_row(path, roles):
-    return {"path": path, "roles": sorted(roles), "deleted": path.endswith(" (deleted)"),
-            "ownership_status": "unavailable", "owners": []}
-
-
 def collect_file_ownership(files, summary, limitations):
     """Resolve file ownership until the deadline; mark the unprocessed tail unavailable."""
     file_rows = []
     paths = sorted(files)
-    for index, path in enumerate(paths):
-        if over_budget():
-            add_limitation(limitations, "time_budget_exceeded")
-            remaining = paths[index:]
-            for pending_path in remaining:
-                file_rows.append(unavailable_file_row(pending_path, files[pending_path]))
-                summary["ownership_unresolved"] += 1
-            break
-
-        row = owner_for(path)
+    rows = resolve_ownership(paths, limitations)
+    for path in paths:
+        row = rows[path]
         row["roles"] = sorted(files[path])
         file_rows.append(row)
         status = row["ownership_status"]
@@ -651,12 +810,19 @@ def collect_unit_descriptions(processes, summary, limitations):
             add_limitation(limitations, "time_budget_exceeded")
             summary["units_unavailable"] += len(unit_names) - index
             break
-        description = describe_unit(unit_name)
+        description = describe_unit(unit_name, resolve_ownership=False)
         if description is None:
             summary["units_unavailable"] += 1
         else:
             units[unit_name] = description
             summary["units_described"] += 1
+    lookups = sorted({d["_fragment_lookup_path"] for d in units.values()
+                      if d.get("_fragment_lookup_path")})
+    rows = resolve_ownership(lookups, limitations) if lookups else {}
+    for description in units.values():
+        path = description.pop("_fragment_lookup_path", None)
+        if path:
+            apply_fragment_ownership(description, rows[path])
     return units
 
 
@@ -686,7 +852,8 @@ def serialize_snapshot(payload, summary, limitations):
 
 def main():
     global _DEADLINE
-    _DEADLINE = time.monotonic() + TIME_BUDGET_SECONDS
+    scan_deadline, ownership_deadline, final_deadline = phase_deadlines(time.monotonic())
+    _DEADLINE = scan_deadline
 
     if len(sys.argv) != 1:
         print("this helper accepts no arguments", file=sys.stderr)
@@ -832,7 +999,9 @@ def main():
     except OSError:
         add_limitation(limitations, "proc_scan_unavailable")
 
+    _DEADLINE = ownership_deadline
     file_rows = collect_file_ownership(files, summary, limitations)
+    _DEADLINE = final_deadline
     units = collect_unit_descriptions(processes, summary, limitations)
 
     payload = {

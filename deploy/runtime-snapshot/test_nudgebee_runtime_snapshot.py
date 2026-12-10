@@ -372,6 +372,359 @@ class CollectorHardeningTests(unittest.TestCase):
         with mock.patch.object(helper, "run", return_value=(1, "")):
             self.assertFalse(helper.dpkg_database_ready())
 
+
+DETAIL = "{name}\t1.0\tamd64\t{name}\t1.0\tlibs\toptional\t\n"
+
+
+class FakeDpkg:
+    """Records dpkg-query calls and answers them like dpkg-query would."""
+
+    def __init__(self, owners, search_rc=None, detail_rc=0, ready=True, extra_search=""):
+        self.owners = owners            # {path: [package, ...]}
+        self.search_rc = search_rc      # force -S exit status
+        self.detail_rc = detail_rc
+        self.ready = ready
+        self.extra_search = extra_search
+        self.calls = []
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        if args == ["dpkg-query", "-S", "--", "/usr/bin/dpkg-query"]:
+            return (0, "dpkg: /usr/bin/dpkg-query\n") if self.ready else (1, "")
+        if args[:3] == ["dpkg-query", "-S", "--"]:
+            out, missing = [self.extra_search] if self.extra_search else [], False
+            for pattern in args[3:]:
+                path = pattern.replace("\\", "") if "\\" in pattern else pattern
+                if path in self.owners:
+                    out.append(", ".join(self.owners[path]) + ": " + path)
+                else:
+                    missing = True
+            rc = self.search_rc if self.search_rc is not None else (1 if missing else 0)
+            return rc, "\n".join(out) + ("\n" if out else "")
+        if args[:2] == ["dpkg-query", "-W"]:
+            if self.detail_rc not in (0, 1):
+                return self.detail_rc, ""
+            return self.detail_rc, "".join(DETAIL.format(name=n) for n in args[3:])
+        return 127, ""
+
+    def search_calls(self):
+        return [c for c in self.calls if c[:3] == ["dpkg-query", "-S", "--"]
+                and c != ["dpkg-query", "-S", "--", "/usr/bin/dpkg-query"]]
+
+    def detail_calls(self):
+        return [c for c in self.calls if c[:2] == ["dpkg-query", "-W"]]
+
+
+class OwnershipBatchingTests(unittest.TestCase):
+    def setUp(self):
+        helper._DEADLINE = None
+        helper._PKG_DETAIL_CACHE.clear()
+        helper._DPKG_READY = None
+
+    def test_chunks_respect_path_count_and_argument_bytes(self):
+        paths = [f"/usr/lib/lib{i:04d}.so" for i in range(600)]
+        _, chunks = helper.ownership_queries(paths)
+        self.assertEqual([256, 256, 88], [len(c) for c in chunks])
+        self.assertEqual(paths, [p for c in chunks for p in c])
+
+        long_paths = ["/opt/" + str(i) + "x" * 20000 for i in range(5)]
+        _, chunks = helper.ownership_queries(long_paths)
+        for chunk in chunks:
+            self.assertLessEqual(sum(len(p.encode()) + 1 for p in chunk), helper.DPKG_BATCH_MAX_ARG_BYTES)
+        self.assertEqual([3, 2], [len(c) for c in chunks])
+
+        oversized = "/opt/" + "y" * (helper.DPKG_BATCH_MAX_ARG_BYTES + 10)
+        _, chunks = helper.ownership_queries(["/usr/bin/a", oversized, "/usr/bin/b"])
+        self.assertIn([oversized], chunks, "an oversized path is still queried, alone")
+
+    def test_one_search_and_one_detail_call_map_mixed_found_and_missing_paths(self):
+        fake = FakeDpkg({"/usr/bin/a": ["pkg-a"], "/usr/lib/libb.so": ["pkg-b", "pkg-a"]})
+        files = {"/usr/bin/a": {"executable"}, "/usr/lib/libb.so": {"shared_library"},
+                 "/opt/local/libc.so": {"shared_library"}}
+        summary = {"ownership_resolved": 0, "ownership_unowned": 0, "ownership_unresolved": 0,
+                   "unique_files_seen": 0}
+        limitations = []
+        with mock.patch.object(helper, "run", side_effect=fake):
+            rows = {r["path"]: r for r in helper.collect_file_ownership(files, summary, limitations)}
+        self.assertEqual(1, len(fake.search_calls()))
+        self.assertEqual(1, len(fake.detail_calls()))
+        self.assertEqual(["pkg-a", "pkg-b"], fake.detail_calls()[0][3:])
+        self.assertEqual("resolved", rows["/usr/bin/a"]["ownership_status"])
+        self.assertEqual(["pkg-b", "pkg-a"], [o["name"] for o in rows["/usr/lib/libb.so"]["owners"]])
+        self.assertEqual("unowned", rows["/opt/local/libc.so"]["ownership_status"])
+        self.assertEqual(["shared_library"], rows["/opt/local/libc.so"]["roles"])
+        self.assertEqual((2, 1, 0, 3), (summary["ownership_resolved"], summary["ownership_unowned"],
+                                        summary["ownership_unresolved"], summary["unique_files_seen"]))
+        self.assertEqual([], limitations)
+
+    def test_missing_path_is_unavailable_when_database_is_not_ready(self):
+        fake = FakeDpkg({"/usr/bin/a": ["pkg-a"]}, ready=False)
+        with mock.patch.object(helper, "run", side_effect=fake):
+            rows = helper.resolve_ownership(["/usr/bin/a", "/opt/x.so"], [])
+        self.assertEqual("resolved", rows["/usr/bin/a"]["ownership_status"])
+        self.assertEqual("unavailable", rows["/opt/x.so"]["ownership_status"])
+
+    def test_exit_two_fails_whole_chunk_and_127_makes_it_unavailable(self):
+        for rc, expected in ((2, "error"), (127, "unavailable")):
+            with self.subTest(rc=rc):
+                helper._PKG_DETAIL_CACHE.clear()
+                fake = FakeDpkg({"/usr/bin/a": ["pkg-a"]}, search_rc=rc)
+                with mock.patch.object(helper, "run", side_effect=fake):
+                    rows = helper.resolve_ownership(["/usr/bin/a", "/usr/bin/b"], [])
+                self.assertEqual({expected}, {r["ownership_status"] for r in rows.values()})
+                self.assertEqual([], fake.detail_calls())
+
+    def test_success_without_an_owner_line_is_an_error_not_unowned(self):
+        fake = FakeDpkg({"/usr/bin/a": ["pkg-a"]}, search_rc=0)
+        with mock.patch.object(helper, "run", side_effect=fake):
+            rows = helper.resolve_ownership(["/usr/bin/a", "/usr/bin/b"], [])
+        self.assertEqual("resolved", rows["/usr/bin/a"]["ownership_status"])
+        self.assertEqual("error", rows["/usr/bin/b"]["ownership_status"])
+
+    def test_glob_character_paths_are_escaped_and_queried_alone(self):
+        glob_paths = ["/opt/app/lib[1].so", "/opt/app/*star.so", "/opt/app/q?.so", "/opt/app/back\\slash.so"]
+        fake = FakeDpkg({glob_paths[0]: ["pkg-g"], "/usr/bin/a": ["pkg-a"]})
+        with mock.patch.object(helper, "run", side_effect=fake):
+            rows = helper.resolve_ownership(["/usr/bin/a"] + glob_paths, [])
+        searches = fake.search_calls()
+        self.assertEqual(5, len(searches))
+        self.assertIn(["dpkg-query", "-S", "--", "/opt/app/lib\\[1].so"], searches)
+        self.assertIn(["dpkg-query", "-S", "--", "/opt/app/\\*star.so"], searches)
+        self.assertIn(["dpkg-query", "-S", "--", "/opt/app/q\\?.so"], searches)
+        self.assertIn(["dpkg-query", "-S", "--", "/opt/app/back\\\\slash.so"], searches)
+        self.assertIn(["dpkg-query", "-S", "--", "/usr/bin/a"], searches)
+        self.assertEqual("resolved", rows[glob_paths[0]]["ownership_status"])
+        self.assertEqual("unowned", rows[glob_paths[1]]["ownership_status"])
+
+    def test_owner_line_for_a_different_path_is_never_attributed(self):
+        # Should a pattern ever match another file, that file's owner line must
+        # not become this path's owner.
+        fake = FakeDpkg({}, search_rc=0, extra_search="other-pkg: /opt/app/lib1.so")
+        with mock.patch.object(helper, "run", side_effect=fake):
+            row = helper.owner_for("/opt/app/lib[1].so")
+        self.assertEqual("error", row["ownership_status"])
+        self.assertEqual([], row["owners"])
+
+    def test_diversion_lines_are_not_package_names(self):
+        out = ("diversion by dash from: /bin/sh\n"
+               "diversion by dash to: /bin/sh.distrib\n"
+               "local diversion from: /usr/bin/x\n"
+               "dash: /bin/sh\n")
+        self.assertEqual(({"/bin/sh": ["dash"]}, {"/bin/sh", "/bin/sh.distrib", "/usr/bin/x"}),
+                         helper.parse_dpkg_search_output(out))
+        calls = []
+
+        def fake_run(args):
+            calls.append(args)
+            if args[:2] == ["dpkg-query", "-S"]:
+                return 0, out
+            return 0, DETAIL.format(name="dash")
+
+        with mock.patch.object(helper, "run", side_effect=fake_run):
+            row = helper.owner_for("/bin/sh")
+        self.assertEqual("resolved", row["ownership_status"])
+        self.assertEqual(["dash"], [o["name"] for o in row["owners"]])
+        self.assertEqual([["dpkg-query", "-W", helper._DPKG_DETAIL_FORMAT, "dash"]],
+                         [c for c in calls if c[:2] == ["dpkg-query", "-W"]])
+
+    def test_diverted_path_without_owner_is_unowned_whatever_else_is_in_the_batch(self):
+        # Real dpkg 1.23.7 output for a usr-is-merged diversion no package owns:
+        # only diversion lines, exit status 0.
+        diverted = "/lib/x86_64-linux-gnu/libhistory.so.8.2"
+        diversion = ("diversion by libreadline8t64 from: " + diverted + "\n"
+                     "diversion by libreadline8t64 to: " + diverted + ".usr-is-merged\n")
+        for others, rc in (([], 0), (["/usr/bin/a"], 0), (["/opt/missing.so"], 1)):
+            with self.subTest(others=others):
+                helper._PKG_DETAIL_CACHE.clear()
+                helper._DPKG_READY = None
+                fake = FakeDpkg({"/usr/bin/a": ["pkg-a"]}, search_rc=rc, extra_search=diversion.rstrip("\n"))
+                with mock.patch.object(helper, "run", side_effect=fake):
+                    rows = helper.resolve_ownership([diverted] + others, [])
+                self.assertEqual("unowned", rows[diverted]["ownership_status"])
+                self.assertEqual([], [c for c in fake.detail_calls() if "libreadline8t64" in " ".join(c)])
+
+        helper._DPKG_READY = None
+        fake = FakeDpkg({}, search_rc=0, extra_search=diversion.rstrip("\n"), ready=False)
+        with mock.patch.object(helper, "run", side_effect=fake):
+            self.assertEqual("unavailable", helper.owner_for(diverted)["ownership_status"])
+
+    def test_batched_detail_falls_back_per_package_for_missing_names(self):
+        def fake_run(args):
+            if args[:2] == ["dpkg-query", "-W"] and len(args) > 4:
+                return 1, DETAIL.format(name="pkg-a")      # pkg-b not returned
+            if args[:2] == ["dpkg-query", "-W"]:
+                return 0, DETAIL.format(name=args[3])
+            return 127, ""
+
+        with mock.patch.object(helper, "run", side_effect=fake_run) as run:
+            result = helper.package_owners(["pkg-a", "pkg-b"])
+        self.assertEqual({"pkg-a": "ok", "pkg-b": "ok"}, {k: v[0] for k, v in result.items()})
+        self.assertEqual(2, run.call_count)
+
+        helper._PKG_DETAIL_CACHE.clear()
+        with mock.patch.object(helper, "run", return_value=(127, "")) as run:
+            result = helper.package_owners(["pkg-a", "pkg-b"])
+        self.assertEqual({"unavailable"}, {v[0] for v in result.values()})
+        self.assertEqual(1, run.call_count, "a timed-out batch must not be retried per package")
+
+    def test_deleted_and_newline_paths_are_not_queried(self):
+        with mock.patch.object(helper, "run") as run:
+            rows = helper.resolve_ownership(["/usr/lib/liba.so (deleted)", "/opt/a\nb.so"], [])
+        run.assert_not_called()
+        self.assertTrue(rows["/usr/lib/liba.so (deleted)"]["deleted"])
+        self.assertEqual({"unavailable"}, {r["ownership_status"] for r in rows.values()})
+
+    def test_unit_fragment_ownership_is_batched(self):
+        processes = [{"systemd_unit": "a.service"}, {"systemd_unit": "b.service"}]
+        described = {
+            "a.service": {"fragment_path": "/lib/systemd/system/a.service",
+                          "_fragment_lookup_path": "/usr/lib/systemd/system/a.service"},
+            "b.service": {"fragment_path": "/etc/systemd/system/b.service",
+                          "_fragment_lookup_path": "/etc/systemd/system/b.service"},
+        }
+        fake = FakeDpkg({"/usr/lib/systemd/system/a.service": ["pkg-a"]})
+        summary = {"units_described": 0, "units_unavailable": 0}
+        with mock.patch.object(helper, "describe_unit", side_effect=lambda u, **kw: dict(described[u])), \
+             mock.patch.object(helper, "run", side_effect=fake):
+            units = helper.collect_unit_descriptions(processes, summary, [])
+        self.assertEqual(1, len(fake.search_calls()))
+        self.assertEqual("resolved", units["a.service"]["fragment_ownership_status"])
+        self.assertEqual("unowned", units["b.service"]["fragment_ownership_status"])
+        self.assertNotIn("_fragment_lookup_path", json.dumps(units))
+
+
+class PhaseBudgetTests(unittest.TestCase):
+    def setUp(self):
+        helper._DEADLINE = None
+        helper._PKG_DETAIL_CACHE.clear()
+        helper._DPKG_READY = None
+
+    def tearDown(self):
+        helper._DEADLINE = None
+
+    def test_phase_deadlines_reserve_unit_time(self):
+        scan, ownership, final = helper.phase_deadlines(1000.0)
+        self.assertEqual(1000.0 + helper.TIME_BUDGET_SECONDS, final)
+        self.assertEqual(final - helper.UNIT_DESCRIPTION_RESERVE_SECONDS, ownership)
+        self.assertEqual(min(1000.0 + helper.PROCESS_SCAN_BUDGET_SECONDS, ownership), scan)
+        self.assertLessEqual(scan, ownership)
+
+    def test_call_timeout_is_capped_by_phase_deadline(self):
+        self.assertEqual(20, helper.call_timeout())
+        with mock.patch.object(helper.time, "monotonic", return_value=100.0):
+            helper._DEADLINE = 105.0
+            self.assertEqual(5.0, helper.call_timeout())
+            helper._DEADLINE = 500.0
+            self.assertEqual(20.0, helper.call_timeout())
+            helper._DEADLINE = 99.0
+            self.assertEqual(1.0, helper.call_timeout())
+        helper._DEADLINE = None
+        with mock.patch.object(helper.subprocess, "run",
+                               side_effect=helper.subprocess.TimeoutExpired("dpkg-query", 20)) as sp:
+            self.assertEqual((127, ""), helper.run(["dpkg-query", "-S", "--", "/x"]))
+        self.assertEqual(20, sp.call_args.kwargs["timeout"])
+
+    def test_unit_budget_exhaustion_leaves_fragment_ownership_unavailable(self):
+        processes = [{"systemd_unit": "a.service"}]
+        summary = {"units_described": 0, "units_unavailable": 0}
+        limitations = []
+        clock = {"now": 0.0}
+
+        def describe(unit, **kw):
+            clock["now"] = 50.0   # describing the unit used up the phase
+            return {"fragment_path": "/etc/systemd/system/a.service",
+                    "_fragment_lookup_path": "/etc/systemd/system/a.service"}
+
+        helper._DEADLINE = 10.0
+        with mock.patch.object(helper.time, "monotonic", side_effect=lambda: clock["now"]), \
+             mock.patch.object(helper, "describe_unit", side_effect=describe), \
+             mock.patch.object(helper, "run") as run:
+            units = helper.collect_unit_descriptions(processes, summary, limitations)
+        run.assert_not_called()
+        self.assertEqual("unavailable", units["a.service"]["fragment_ownership_status"])
+        self.assertIn("time_budget_exceeded", limitations)
+        self.assertEqual(1, summary["units_described"])
+
+    def test_ownership_exhaustion_does_not_consume_unit_reserve(self):
+        """End to end through main(): file ownership overruns its phase, yet the
+        unit phase starts with its reserved budget and describes the unit."""
+        class Entry:
+            name = "4242"
+
+        class Scan:
+            def __iter__(self):
+                return iter([Entry()])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        from contextlib import ExitStack
+        from io import StringIO
+        import builtins
+
+        real_open = builtins.open
+        files = {
+            "/proc/sys/kernel/random/boot_id": "boot",
+            "/proc/4242/comm": "payments\n",
+            "/proc/4242/cgroup": "0::/system.slice/payments.service\n",
+            "/proc/4242/maps": ("7f00-7f01 r-xp 0 08:01 1 /usr/lib/libz.so\n"
+                                "7f02-7f03 r-xp 0 08:01 2 /opt/app/lib[1].so\n"),
+        }
+
+        def fake_open(path, *args, **kwargs):
+            if path in files:
+                return StringIO(files[path])
+            return real_open(path, *args, **kwargs)
+
+        clock = {"now": 1000.0}
+        ownership_calls = []
+
+        def fake_chunk(chunk):
+            ownership_calls.append(list(chunk))
+            # The first ownership call runs past the ownership deadline.
+            clock["now"] = 1000.0 + helper.TIME_BUDGET_SECONDS - helper.UNIT_DESCRIPTION_RESERVE_SECONDS + 1
+            return {p: helper.ownership_row(p, "unowned") for p in chunk}
+
+        described = []
+
+        def fake_describe(unit, **kw):
+            described.append((unit, clock["now"]))
+            return {"type": "simple"}
+
+        output = []
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(helper.time, "monotonic", side_effect=lambda: clock["now"]))
+            stack.enter_context(mock.patch.object(helper.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(helper.os, "scandir", return_value=Scan()))
+            stack.enter_context(mock.patch.object(helper, "root_identity", return_value=(8, 1)))
+            stack.enter_context(mock.patch.object(helper.os, "readlink", return_value="/usr/bin/payments"))
+            stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+            stack.enter_context(mock.patch.object(helper, "process_evidence", return_value={}))
+            stack.enter_context(mock.patch.object(helper, "resolve_ownership_chunk", side_effect=fake_chunk))
+            stack.enter_context(mock.patch.object(helper, "describe_unit", side_effect=fake_describe))
+            mock_sys = stack.enter_context(mock.patch.object(helper, "sys"))
+            stack.enter_context(mock.patch("builtins.print", side_effect=lambda value: output.append(value)))
+            mock_sys.argv = ["nudgebee-runtime-snapshot"]
+            mock_sys.stderr = StringIO()
+            self.assertEqual(0, helper.main())
+
+        payload = json.loads(output[0])
+        self.assertEqual(1, len(ownership_calls), "the second chunk must not start after the deadline")
+        self.assertEqual(["payments.service"], [u for u, _ in described])
+        self.assertEqual({"payments.service": {"type": "simple"}}, payload["units"])
+        self.assertEqual(1, payload["summary"]["units_described"])
+        statuses = {r["path"]: r["ownership_status"] for r in payload["files"]}
+        self.assertEqual(3, len(statuses))
+        self.assertEqual(1, list(statuses.values()).count("unowned"))
+        self.assertEqual(2, list(statuses.values()).count("unavailable"))
+        self.assertIn("time_budget_exceeded", payload["limitations"])
+        self.assertEqual("partial", payload["coverage"])
+        self.assertEqual(2, payload["helper_version"])
+        self.assertEqual(1, payload["schema_version"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
